@@ -9,6 +9,7 @@ from src.agent.llm.contract import LLMProvider
 from src.agent.artifacts.conversation_history import Conversation
 from src.agent.tools.tools import ToolResult
 
+
 TOOL_PRIORITY: dict[str, int] = {
     "recall_memory_tool": 95,
     "save_memory_tool": 90,
@@ -19,6 +20,86 @@ TOOL_PRIORITY: dict[str, int] = {
     "summarize_dataframe_tool": 80,
     "create_plotly_chart_tool": 75,
 }
+
+
+def _to_text(content: Any) -> str:
+    """Convierte cualquier contenido a texto determinista."""
+    if isinstance(content, str):
+        return content
+    return json.dumps(content, ensure_ascii=False, sort_keys=True, default=str)
+
+
+def _norm_key(content: Any) -> str:
+    """Normaliza espacios para comparar contenido sin importar indentación."""
+    return " ".join(_to_text(content).split())
+
+
+def _deduplicate_observations(
+    observations: list[ToolResult],
+) -> tuple[list[ToolResult], int]:
+    """Elimina observaciones duplicadas conservando la última aparición."""
+    seen: set[str] = set()
+    deduped_rev: list[ToolResult] = []
+    removed = 0
+
+    for obs in reversed(observations):
+        key = _norm_key(obs.content)
+        if key in seen:
+            removed += 1
+            continue
+        seen.add(key)
+        deduped_rev.append(obs)
+
+    deduped_rev.reverse()
+    return deduped_rev, removed
+
+
+def _deduplicate_history(
+    history: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], int]:
+    """Elimina turnos duplicados en la conversación borrando el par (user, assistant)."""
+    chunks: list[list[dict[str, Any]]] = []
+    i = 0
+    while i < len(history):
+        if (
+            i + 1 < len(history)
+            and history[i].get("role") == "user"
+            and history[i + 1].get("role") == "assistant"
+        ):
+            chunks.append([history[i], history[i + 1]])
+            i += 2
+        else:
+            chunks.append([history[i]])
+            i += 1
+
+    seen: set[tuple[str, ...]] = set()
+    deduped_chunks_rev: list[list[dict[str, Any]]] = []
+    removed_messages = 0
+
+    for chunk in reversed(chunks):
+        if len(chunk) == 2:
+            key = (
+                "pair",
+                _norm_key(chunk[0].get("content", "")),
+                _norm_key(chunk[1].get("content", "")),
+            )
+        else:
+            key = (
+                "single",
+                str(chunk[0].get("role", "")),
+                _norm_key(chunk[0].get("content", "")),
+            )
+
+        if key in seen:
+            removed_messages += len(chunk)
+            continue
+
+        seen.add(key)
+        deduped_chunks_rev.append(chunk)
+
+    deduped_chunks_rev.reverse()
+    deduped_history = [msg for chunk in deduped_chunks_rev for msg in chunk]
+    return deduped_history, removed_messages
 
 
 def _truncate_text_to_tokens(
@@ -60,7 +141,7 @@ def prepare_agent_input(
     reserve_output_tokens: int = 1500,
     keep_last_messages: int = 10,
 ) -> dict[str, Any]:
-    """Presupuesta los inputs antes de `decide_next` degradando in-place solo si hay overflow."""
+    """Presupuesta los inputs antes de `decide_next` deduplicando y degradando solo si hay overflow."""
     input_budget = total_budget_tokens - reserve_output_tokens
     if input_budget <= 0:
         raise ValueError("total_budget_tokens debe superar reserve_output_tokens")
@@ -81,18 +162,18 @@ def prepare_agent_input(
             f"({fixed_tokens} > {input_budget} tokens)."
         )
 
-    # 2. Medición inicial de bloques degradables (sin duplicar objetos)
-    obs_list = observations if observations is not None else []
-    obs_contents = [
-        obs.content
-        if isinstance(obs.content, str)
-        else json.dumps(obs.content, ensure_ascii=False)
-        for obs in obs_list
-    ]
+    # 2. Deduplicación y medición inicial de bloques degradables
+    obs_list, deduped_obs = (
+        _deduplicate_observations(observations) if observations else ([], 0)
+    )
+    obs_contents = [_to_text(obs.content) for obs in obs_list]
     obs_tokens = [token_counter(c) for c in obs_contents]
 
-    history: list[dict[str, str]] | None = (
+    raw_history = (
         conversation.as_dicts(keep_last_messages) if conversation is not None else None
+    )
+    history, deduped_hist_msgs = (
+        _deduplicate_history(raw_history) if raw_history is not None else (None, 0)
     )
     hist_tokens = (
         [token_counter(json.dumps(m, ensure_ascii=False)) for m in history]
@@ -176,10 +257,13 @@ def prepare_agent_input(
             "history_tokens": total_hist_tokens,
             "used_input_tokens": used_total,
             "remaining_input_tokens": input_budget - used_total,
+            "observations_deduplicated": deduped_obs,
+            "history_deduplicated_messages": deduped_hist_msgs,
             "observations_truncated": truncated_obs_log,
             "history_dropped_messages": dropped_messages,
         },
     }
+
 
 if __name__ == "__main__":
 
@@ -192,7 +276,7 @@ if __name__ == "__main__":
         def as_dicts(self, keep_last: int) -> list[dict[str, str]]:
             return list(self._messages[-keep_last:])
 
-    def make_obs(tool_name: str, content: str) -> SimpleNamespace:
+    def make_obs(tool_name: str, content: Any) -> SimpleNamespace:
         return SimpleNamespace(content=content, metadata={"name": tool_name})
 
     def print_prepared(title: str, prepared: dict[str, Any]) -> None:
@@ -203,7 +287,11 @@ if __name__ == "__main__":
         for i, obs in enumerate(prepared["observations"]):
             name = (obs.metadata or {}).get("name")
             content = str(obs.content)
-            preview = content if len(content) <= 80 else f"{content[:40]} ... {content[-20:]} (len={len(content)})"
+            preview = (
+                content
+                if len(content) <= 80
+                else f"{content[:40]} ... {content[-20:]} (len={len(content)})"
+            )
             print(f"  [{i}] {name}: {preview!r}")
 
     # 1. Sin overflow: todo intacto
@@ -317,5 +405,36 @@ if __name__ == "__main__":
         raise AssertionError("Debía lanzar RuntimeError")
     except RuntimeError as exc:
         print(f"\n=== 4. Error esperado ===\n{exc}")
+
+    # 5. Deduplicación simple en observations y pares (user, assistant) en history
+    conv_dups = FakeConversation([
+        {"role": "user", "content": "Cargar skill sql"},
+        {"role": "assistant", "content": "Reglas SQL cargadas"},
+        {"role": "user", "content": "Ventas por categoría"},
+        {"role": "assistant", "content": "Bebidas lidera con 25%"},
+        {"role": "user", "content": "Cargar skill sql"},
+        {"role": "assistant", "content": "Reglas SQL cargadas"},
+    ])
+    obs_dups = [
+        make_obs("load_skill_instructions_tool", "Reglas SQL cargadas"),
+        make_obs("execute_query_tool", {"mes": "enero", "total": 100}),
+        make_obs("load_skill_instructions_tool", "Reglas   SQL\ncargadas"),
+        make_obs("execute_query_tool", {"total": 100, "mes": "enero"}),
+    ]
+    res_dedup = prepare_agent_input(
+        system_prompt="Sys",
+        user_message="Continuar",
+        available_tools=[],
+        observations=obs_dups,
+        conversation=conv_dups,
+        token_counter=client.count_tokens,
+        total_budget_tokens=5000,
+        reserve_output_tokens=0,
+    )
+    assert res_dedup["budget_report"]["observations_deduplicated"] == 2
+    assert res_dedup["budget_report"]["history_deduplicated_messages"] == 2
+    assert len(res_dedup["observations"]) == 2
+    assert len(res_dedup["history"]) == 4
+    print_prepared("5. Deduplicación simple", res_dedup)
 
     print("\nTodas las pruebas de context.py pasaron.")
