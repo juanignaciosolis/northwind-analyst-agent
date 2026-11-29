@@ -47,4 +47,5 @@ src/agent/artifacts/*.html
 tests/populate_dataset.py
 
 # Memory
-.conversation_history/*.json
+conversation_history/
+.conversation_history/

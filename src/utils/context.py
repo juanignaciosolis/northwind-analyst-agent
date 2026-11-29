@@ -1,521 +1,321 @@
+from dataclasses import dataclass
+from typing import Any, Callable
+import json
+from types import SimpleNamespace
+
 from src.settings import settings
 from src.agent.llm import build_provider
 from src.agent.llm.contract import LLMProvider
-from dataclasses import dataclass
-from typing import Any 
+from src.agent.artifacts.conversation_history import Conversation
+from src.agent.tools.tools import ToolResult
+
+TOOL_PRIORITY: dict[str, int] = {
+    "recall_memory_tool": 95,
+    "save_memory_tool": 90,
+    "supersede_memory_tool": 90,
+    "load_skill_instructions_tool": 88,
+    "load_skill_reference_tool": 85,
+    "execute_query_tool": 80,
+    "summarize_dataframe_tool": 80,
+    "create_plotly_chart_tool": 75,
+}
 
 
-def estimate_tokens(text: str, client: LLMProvider) -> int:
-    """Estima u obtiene el conteo exacto de tokens delegándolo 
-    al cliente correspondiente según el proveedor configurado.
-    """
-    text = str(text)
-    if not text:
-        return 0
-
-    return client.count_tokens(text)
-
-
-def truncate_to_tokens(
+def _truncate_text_to_tokens(
     text: str,
     max_tokens: int,
-) -> str:
-    """Trunca texto usando la misma estimación didáctica de tokens.
+    token_counter: Callable[[str], int],
+) -> tuple[str, int]:
+    """Recorta `text` para que entre en `max_tokens`. Devuelve `(texto, tokens)`."""
+    if not text or max_tokens <= 0:
+        return "", 0
 
-    Devuelve el texto original si ya entra en ``max_tokens``. Si no entra,
-    recorta por caracteres y agrega ``…`` para hacer visible la pérdida.
-    """
-    if max_tokens <= 0:
-        return ""
+    low, high = 0, len(text)
+    best_text = ""
+    best_tokens = 0
 
-    if (
-        estimate_tokens(text)
-        <= max_tokens
-    ):
-        return text
+    while low <= high:
+        mid = (low + high) // 2
+        candidate = text[:mid].rstrip() + "…"
+        cand_tokens = token_counter(candidate)
+        if cand_tokens <= max_tokens:
+            best_text = candidate
+            best_tokens = cand_tokens
+            low = mid + 1
+        else:
+            high = mid - 1
 
-    max_chars = max(
-        0,
-        max_tokens * 4,
+    return best_text, best_tokens
+
+
+def prepare_agent_input(
+    *,
+    system_prompt: str | None,
+    user_message: str,
+    available_tools: list[dict[str, Any]] | None,
+    observations: list[ToolResult] | None,
+    conversation: Conversation | None,
+    token_counter: Callable[[str], int],
+    total_budget_tokens: int = 16000,
+    reserve_output_tokens: int = 1500,
+    keep_last_messages: int = 10,
+) -> dict[str, Any]:
+    """Presupuesta los inputs antes de `decide_next` degradando in-place solo si hay overflow."""
+    input_budget = total_budget_tokens - reserve_output_tokens
+    if input_budget <= 0:
+        raise ValueError("total_budget_tokens debe superar reserve_output_tokens")
+
+    # 1. Bloques obligatorios (no se degradan)
+    sys_tokens = token_counter(system_prompt) if system_prompt else 0
+    user_tokens = token_counter(user_message)
+    tools_tokens = (
+        token_counter(json.dumps(available_tools, ensure_ascii=False))
+        if available_tools
+        else 0
+    )
+    fixed_tokens = sys_tokens + user_tokens + tools_tokens
+
+    if fixed_tokens > input_budget:
+        raise RuntimeError(
+            f"Presupuesto insuficiente para bloques obligatorios "
+            f"({fixed_tokens} > {input_budget} tokens)."
+        )
+
+    # 2. Medición inicial de bloques degradables (sin duplicar objetos)
+    obs_list = observations if observations is not None else []
+    obs_contents = [
+        obs.content
+        if isinstance(obs.content, str)
+        else json.dumps(obs.content, ensure_ascii=False)
+        for obs in obs_list
+    ]
+    obs_tokens = [token_counter(c) for c in obs_contents]
+
+    history: list[dict[str, str]] | None = (
+        conversation.as_dicts(keep_last_messages) if conversation is not None else None
+    )
+    hist_tokens = (
+        [token_counter(json.dumps(m, ensure_ascii=False)) for m in history]
+        if history
+        else []
     )
 
-    if max_chars <= 1:
-        return ""
+    total_obs_tokens = sum(obs_tokens)
+    total_hist_tokens = sum(hist_tokens)
+    overflow = (fixed_tokens + total_obs_tokens + total_hist_tokens) - input_budget
 
-    return (
-        text[: max_chars - 1].rstrip()
-        + "…"
-    )
+    dropped_messages = 0
+    truncated_obs_log: list[dict[str, Any]] = []
 
+    # 3. Degradación solo si hay overflow
+    if overflow > 0:
+        # 3a. Descartar mensajes más viejos de `history`
+        if history:
+            start_idx = 0
+            while start_idx < len(history) and overflow > 0:
+                overflow -= hist_tokens[start_idx]
+                total_hist_tokens -= hist_tokens[start_idx]
+                start_idx += 1
+            if start_idx > 0:
+                dropped_messages = start_idx
+                history = history[start_idx:]
 
-def deduplicate_text_blocks(blocks: list[str],) -> list[str]:
-    """Elimina bloques textuales repetidos preservando el primer orden.
-
-    La comparación ignora diferencias de mayúsculas y espacios. Esto reduce
-    context rot y gasto de tokens sin alterar la primera evidencia observada.
-    """
-    seen = set()
-    result = []
-
-    for block in blocks:
-        normalized = " ".join(
-            str(block)
-            .casefold()
-            .split()
-        )
-
-        if (
-            not normalized
-            or normalized in seen
-        ):
-            continue
-
-        seen.add(normalized)
-        result.append(str(block))
-
-    return result
-
-
-@dataclass
-class ContextItem:
-    """Unidad candidata a entrar en el contexto del modelo.
-
-    ``priority`` ordena importancia, ``required`` prohíbe descartarla y
-    ``max_tokens`` limita cuánto contenido de esa sección puede ocupar.
-    """
-
-    name: str
-    text: str
-    priority: int
-    required: bool = False
-    allow_truncate: bool = True
-    max_tokens: int | None = None
-
-
-class ContextBuilder:
-    """Selecciona contexto bajo presupuesto de entrada + reserva de salida.
-
-    El presupuesto se aplica sobre el texto renderizado real, incluidos los
-    encabezados ``## ...`` y los separadores entre secciones.
-    """
-
-    def __init__(
-        self,
-        total_budget_tokens: int,
-        reserve_output_tokens: int,
-    ):
-        """Configura presupuesto total y reserva para la respuesta del modelo."""
-        if total_budget_tokens <= 0 or reserve_output_tokens < 0:
-            raise ValueError("El total debe ser positivo y la reserva no negativa")
-        if (
-            total_budget_tokens
-            <= reserve_output_tokens
-        ):
-            raise ValueError(
-                "El presupuesto total debe "
-                "superar la reserva de salida"
-            )
-
-        self.total_budget_tokens = (total_budget_tokens)
-        self.reserve_output_tokens = (reserve_output_tokens)
-        self.items: list[ContextItem] = []
-
-    @property
-    def input_budget_tokens(self) -> int:
-        """Devuelve los tokens disponibles para el contexto de entrada."""
-        return (
-            self.total_budget_tokens
-            - self.reserve_output_tokens
-        )
-
-    def add(
-        self,
-        name: str,
-        text: str,
-        *,
-        priority: int,
-        required: bool = False,
-        allow_truncate: bool = True,
-        max_tokens: int | None = None,
-    ):
-        """Agrega una sección candidata al contexto.
-
-        Los bloques vacíos se ignoran. La función no decide todavía si la
-        sección entra: esa decisión ocurre en ``build`` cuando conocemos el
-        presupuesto y el orden global.
-        """
-        if max_tokens is not None and max_tokens <= 0:
-            raise ValueError("max_tokens debe ser positivo")
-        if not str(text).strip():
-            return
-
-        self.items.append(
-            ContextItem(
-                name=name,
-                text=str(text).strip(),
-                priority=priority,
-                required=required,
-                allow_truncate=(allow_truncate),
-                max_tokens=max_tokens,
-            )
-        )
-
-    def _prepare_text(
-        self,
-        item: ContextItem,
-    ) -> tuple[str, bool]:
-        """Aplica el límite local de una sección antes del presupuesto global."""
-        text = item.text
-        truncated = False
-
-        if (
-            item.max_tokens
-            is not None
-            and estimate_tokens(text)
-            > item.max_tokens
-        ):
-            if not item.allow_truncate:
-                return (
-                    text,
-                    False,
-                )
-
-            text = truncate_to_tokens(
-                text,
-                item.max_tokens,
-            )
-            truncated = True
-
-        return (
-            text,
-            truncated,
-        )
-
-    @staticmethod
-    def _render_block(
-        name: str,
-        text: str,
-    ) -> str:
-        """Renderiza exactamente una sección como aparecerá en el prompt."""
-        return (
-            f"## {name}\n"
-            f"{text}"
-        )
-
-    def _fit_optional_text(
-        self,
-        *,
-        name: str,
-        text: str,
-        rendered_parts: list[str],
-    ) -> str:
-        """Busca el fragmento más largo que todavía entra en el presupuesto.
-
-        Usa búsqueda binaria sobre el límite estimado de tokens del contenido.
-        De este modo también quedan contabilizados el encabezado y los
-        separadores del prompt.
-        """
-        low = 0
-        high = estimate_tokens(text)
-        best = ""
-
-        while low <= high:
-            mid = (low + high) // 2
-
-            fragment = (
-                truncate_to_tokens(
-                    text,
-                    mid,
-                )
-                if mid > 0
-                else ""
-            )
-
-            if not fragment:
-                projected_parts = list(rendered_parts)
-            else:
-                projected_parts = [
-                    *rendered_parts,
-                    self._render_block(
-                        name,
-                        fragment,
-                    ),
-                ]
-
-            projected = "\n\n".join(projected_parts)
-
-            if (
-                estimate_tokens(projected)
-                <= self.input_budget_tokens
-            ):
-                best = fragment
-                low = mid + 1
-            else:
-                high = mid - 1
-
-        return best
-
-    def build(self) -> dict[str, Any]:
-        """Construye el contexto final respetando prioridad y presupuesto.
-
-        Returns
-        -------
-        dict
-            Incluye texto renderizado, secciones incluidas/descartadas,
-            presupuesto usado, reserva de salida y tokens remanentes.
-
-        Las secciones obligatorias se evalúan primero. Si una obligatoria no
-        entra, fallamos de forma explícita en vez de producir un prompt que
-        viola el contrato de contexto.
-        """
-        included = []
-        dropped = []
-        rendered_parts: list[str] = []
-
-        ordered = sorted(
-            self.items,
-            key=lambda item: (
-                not item.required,
-                -item.priority,
-                item.name,
-            ),
-        )
-
-        for item in ordered:
-            if (item.max_tokens is not None
-                    and estimate_tokens(item.text) > item.max_tokens
-                    and not item.allow_truncate):
-                if item.required:
-                    raise RuntimeError(f"Límite local insuficiente: {item.name}")
-                dropped.append({"name": item.name, "reason": "section_limit",
-                                "priority": item.priority})
-                continue
-            text, pre_truncated = (self._prepare_text(item))
-
-            block = self._render_block(
-                item.name,
-                text,
-            )
-
-            projected_parts = [
-                *rendered_parts,
-                block,
-            ]
-
-            projected = "\n\n".join(projected_parts)
-
-            previous_text = ("\n\n".join(rendered_parts))
-
-            previous_tokens = (estimate_tokens(previous_text))
-
-            projected_tokens = (estimate_tokens(projected))
-
-            if (
-                projected_tokens
-                <= self.input_budget_tokens
-            ):
-                rendered_parts = (projected_parts)
-
-                included.append({
-                    "name":
-                        item.name,
-                    "text":
-                        text,
-                    # ``tokens`` mide el costo incremental real
-                    # de esta sección ya renderizada.
-                    "tokens":
-                        projected_tokens
-                        - previous_tokens,
-                    "content_tokens":
-                        estimate_tokens(text),
-                    "priority":
-                        item.priority,
-                    "required":
-                        item.required,
-                    "truncated":
-                        pre_truncated,
-                })
-                continue
-
-            if item.required:
-                raise RuntimeError(
-                    "Context budget insuficiente "
-                    "para sección obligatoria: "
-                    f"{item.name}"
-                )
-
-            if item.allow_truncate:
-                fragment = (
-                    self._fit_optional_text(
-                        name=item.name,
-                        text=text,
-                        rendered_parts=(rendered_parts),
+        # 3b. Truncar `observations` in-place de menor a mayor prioridad
+        if overflow > 0 and obs_list:
+            last_idx = len(obs_list) - 1
+            degradation_order = sorted(
+                range(len(obs_list)),
+                key=lambda i: (
+                    TOOL_PRIORITY.get(
+                        (obs_list[i].metadata or {}).get("name", ""), 70
                     )
-                )
+                    + (10 if i == last_idx else 0),
+                    i,
+                ),
+            )
 
-                # Un fragmento diminuto suele aportar ruido. Pedimos un mínimo
-                # de 24 tokens de contenido para incluir una sección parcial.
-                if (
-                    fragment
-                    and estimate_tokens(fragment)
-                    >= 24
-                ):
-                    fitted_block = (
-                        self._render_block(
-                            item.name,
-                            fragment,
-                        )
-                    )
-
-                    new_parts = [
-                        *rendered_parts,
-                        fitted_block,
-                    ]
-
-                    new_text = "\n\n".join(new_parts)
-
-                    new_tokens = (estimate_tokens(new_text))
-
-                    included.append({
-                        "name":
-                            item.name,
-                        "text":
-                            fragment,
-                        "tokens":
-                            new_tokens
-                            - previous_tokens,
-                        "content_tokens":
-                            estimate_tokens(fragment),
-                        "priority":
-                            item.priority,
-                        "required":
-                            item.required,
-                        "truncated":
-                            True,
-                    })
-
-                    rendered_parts = (new_parts)
+            for idx in degradation_order:
+                if overflow <= 0:
+                    break
+                current = obs_tokens[idx]
+                if current == 0:
                     continue
 
-            dropped.append({
-                "name":
-                    item.name,
-                "reason":
-                    "budget",
-                "estimated_tokens":
-                    projected_tokens
-                    - previous_tokens,
-                "priority":
-                    item.priority,
-            })
-
-        rendered = "\n\n".join(rendered_parts)
-
-        used_input_tokens = (estimate_tokens(rendered))
-
-        return {
-            "text":
-                rendered,
-            "items":
-                included,
-            "dropped":
-                dropped,
-            "used_input_tokens":
-                used_input_tokens,
-            "input_budget_tokens":
-                self.input_budget_tokens,
-            "reserved_output_tokens":
-                self.reserve_output_tokens,
-            "remaining_input_tokens":
-                self.input_budget_tokens
-                - used_input_tokens,
-        }
-
-
-def compact_conversation(
-    messages: list[dict],
-    *,
-    keep_last: int = 4,
-    summary_item_chars: int = 180,
-) -> dict[str, Any]:
-    """Compacta mensajes viejos y conserva una ventana reciente.
-
-    Parameters
-    ----------
-    messages:
-        Historial ordenado de mensajes.
-    keep_last:
-        Cantidad de mensajes recientes que permanecen sin resumir.
-    summary_item_chars:
-        Máximo de caracteres conservados por mensaje antiguo.
-
-    Returns
-    -------
-    dict
-        ``summary`` con el historial antiguo compactado, ``recent`` con la
-        ventana intacta y ``compacted_count`` para observabilidad.
-
-    Esta implementación es deliberadamente simple y determinista. En sistemas
-    reales, el resumen también debería evaluarse para detectar pérdida o
-    distorsión de hechos críticos.
-    """
-    if keep_last < 0 or summary_item_chars <= 0:
-        raise ValueError("keep_last debe ser >= 0 y summary_item_chars > 0")
-
-    if len(messages) <= keep_last:
-        return {
-            "summary": "",
-            "recent": list(messages),
-            "compacted_count": 0,
-        }
-
-    # En Python, -0 equivale a 0: tratamos este caso explícitamente.
-    old = messages[:-keep_last] if keep_last else messages
-    recent = messages[-keep_last:] if keep_last else []
-
-    summary_lines = []
-
-    for message in old:
-        kind = message.get(
-            "kind",
-            "context",
-        )
-
-        role = message.get(
-            "role",
-            "unknown",
-        )
-
-        content = " ".join(
-            str(
-                message.get(
-                    "content",
-                    "",
+                target = max(0, current - overflow)
+                trimmed, new_tokens = _truncate_text_to_tokens(
+                    obs_contents[idx],
+                    target,
+                    token_counter,
                 )
-            ).split()
-        )
+                saved = current - new_tokens
+                if saved > 0:
+                    obs_list[idx].content = trimmed
+                    obs_tokens[idx] = new_tokens
+                    total_obs_tokens -= saved
+                    overflow -= saved
+                    truncated_obs_log.append({
+                        "index": idx,
+                        "tool": (obs_list[idx].metadata or {}).get("name"),
+                        "before_tokens": current,
+                        "after_tokens": new_tokens,
+                    })
 
-        content = content[:summary_item_chars]
-
-        summary_lines.append(
-            f"- [{kind}] "
-            f"{role}: "
-            f"{content}"
-        )
+    used_total = fixed_tokens + total_obs_tokens + total_hist_tokens
 
     return {
-        "summary":
-            "Resumen acumulado:\n"
-            + "\n".join(summary_lines),
-        "recent":
-            recent,
-        "compacted_count":
-            len(old),
+        "system_prompt": system_prompt,
+        "user_message": user_message,
+        "available_tools": available_tools,
+        "observations": obs_list,
+        "history": history,
+        "budget_report": {
+            "input_budget_tokens": input_budget,
+            "reserved_output_tokens": reserve_output_tokens,
+            "fixed_tokens": fixed_tokens,
+            "observations_tokens": total_obs_tokens,
+            "history_tokens": total_hist_tokens,
+            "used_input_tokens": used_total,
+            "remaining_input_tokens": input_budget - used_total,
+            "observations_truncated": truncated_obs_log,
+            "history_dropped_messages": dropped_messages,
+        },
     }
 
-
-
 if __name__ == "__main__":
+
     client = build_provider(settings)
-    texto = "Hola como va?"
-    print("Total", estimate_tokens(texto,client))
+
+    class FakeConversation:
+        def __init__(self, messages: list[dict[str, str]]):
+            self._messages = messages
+
+        def as_dicts(self, keep_last: int) -> list[dict[str, str]]:
+            return list(self._messages[-keep_last:])
+
+    def make_obs(tool_name: str, content: str) -> SimpleNamespace:
+        return SimpleNamespace(content=content, metadata={"name": tool_name})
+
+    def print_prepared(title: str, prepared: dict[str, Any]) -> None:
+        print(f"\n=== {title} ===")
+        print("Budget:", json.dumps(prepared["budget_report"], ensure_ascii=False, indent=2))
+        print("History:", prepared["history"])
+        print("Observations:")
+        for i, obs in enumerate(prepared["observations"]):
+            name = (obs.metadata or {}).get("name")
+            content = str(obs.content)
+            preview = content if len(content) <= 80 else f"{content[:40]} ... {content[-20:]} (len={len(content)})"
+            print(f"  [{i}] {name}: {preview!r}")
+
+    # 1. Sin overflow: todo intacto
+    conv_ok = FakeConversation([
+        {"role": "user", "content": "hola"},
+        {"role": "assistant", "content": "buenas"},
+    ])
+    res_ok = prepare_agent_input(
+        system_prompt="Reglas",
+        user_message="Ventas del último mes",
+        available_tools=[{"name": "execute_query_tool"}],
+        observations=[make_obs("execute_query_tool", "resultado corto")],
+        conversation=conv_ok,
+        token_counter=client.count_tokens,
+        total_budget_tokens=2000,
+        reserve_output_tokens=200,
+    )
+    assert res_ok["budget_report"]["history_dropped_messages"] == 0
+    assert res_ok["budget_report"]["observations_truncated"] == []
+    print_prepared("1. Sin overflow", res_ok)
+
+    # 2. Overflow leve: descarta history viejo antes de tocar observations
+    conv_long = FakeConversation([
+        {"role": "user", "content": "M1 " + ("x" * 120)},
+        {"role": "assistant", "content": "M2 " + ("y" * 120)},
+        {"role": "user", "content": "M3 corto"},
+    ])
+    obs_keep = [make_obs("execute_query_tool", "dato importante")]
+    baseline_2 = prepare_agent_input(
+        system_prompt="Sys",
+        user_message="Pregunta",
+        available_tools=[],
+        observations=[make_obs("execute_query_tool", "dato importante")],
+        conversation=conv_long,
+        token_counter=client.count_tokens,
+        total_budget_tokens=5000,
+        reserve_output_tokens=0,
+    )["budget_report"]
+
+    tight_budget_2 = baseline_2["used_input_tokens"] - 40
+    res_hist = prepare_agent_input(
+        system_prompt="Sys",
+        user_message="Pregunta",
+        available_tools=[],
+        observations=obs_keep,
+        conversation=conv_long,
+        token_counter=client.count_tokens,
+        total_budget_tokens=tight_budget_2,
+        reserve_output_tokens=0,
+    )
+    assert res_hist["budget_report"]["history_dropped_messages"] >= 1
+    assert res_hist["budget_report"]["observations_truncated"] == []
+    assert obs_keep[0].content == "dato importante"
+    assert res_hist["budget_report"]["used_input_tokens"] <= tight_budget_2
+    print_prepared("2. Overflow en history", res_hist)
+
+    # 3. Overflow fuerte: trunca observations in-place por prioridad
+    obs_low = make_obs("create_plotly_chart_tool", "G" * 400)   # prio 75
+    obs_high = make_obs("recall_memory_tool", "M" * 400)        # prio 95
+    obs_latest = make_obs("execute_query_tool", "Q" * 400)      # prio 80 + 10
+
+    obs_low_tokens = client.count_tokens(obs_low.content)
+    baseline_3 = prepare_agent_input(
+        system_prompt="Sys",
+        user_message="Pregunta",
+        available_tools=[],
+        observations=[
+            make_obs("create_plotly_chart_tool", "G" * 400),
+            make_obs("recall_memory_tool", "M" * 400),
+            make_obs("execute_query_tool", "Q" * 400),
+        ],
+        conversation=None,
+        token_counter=client.count_tokens,
+        total_budget_tokens=5000,
+        reserve_output_tokens=0,
+    )["budget_report"]
+
+    tight_budget_3 = baseline_3["used_input_tokens"] - max(1, obs_low_tokens // 2)
+    res_obs = prepare_agent_input(
+        system_prompt="Sys",
+        user_message="Pregunta",
+        available_tools=[],
+        observations=[obs_low, obs_high, obs_latest],
+        conversation=None,
+        token_counter=client.count_tokens,
+        total_budget_tokens=tight_budget_3,
+        reserve_output_tokens=0,
+    )
+    assert res_obs["budget_report"]["used_input_tokens"] <= tight_budget_3
+    assert res_obs["budget_report"]["observations_truncated"][0]["tool"] == "create_plotly_chart_tool"
+    assert obs_high.content == "M" * 400
+    assert obs_latest.content == "Q" * 400
+    assert obs_low.content.endswith("…") or obs_low.content == ""
+    print_prepared("3. Overflow en observations", res_obs)
+
+    # 4. Bloques obligatorios exceden presupuesto: debe fallar
+    fixed_sys = "A" * 400
+    fixed_user = "B" * 400
+    fixed_cost = client.count_tokens(fixed_sys) + client.count_tokens(fixed_user)
+    try:
+        prepare_agent_input(
+            system_prompt=fixed_sys,
+            user_message=fixed_user,
+            available_tools=[],
+            observations=[],
+            conversation=None,
+            token_counter=client.count_tokens,
+            total_budget_tokens=max(2, fixed_cost),
+            reserve_output_tokens=1,
+        )
+        raise AssertionError("Debía lanzar RuntimeError")
+    except RuntimeError as exc:
+        print(f"\n=== 4. Error esperado ===\n{exc}")
+
+    print("\nTodas las pruebas de context.py pasaron.")

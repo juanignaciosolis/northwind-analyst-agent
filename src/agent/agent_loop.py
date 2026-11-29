@@ -2,12 +2,11 @@ from __future__ import annotations
 
 import time
 import json
-from typing import Any, Literal
+from typing import Any, Literal, Callable
 from pathlib import Path
 import uuid
 from rich.console import Console
 from rich.panel import Panel
-from rich.prompt import Prompt
 from rich.table import Table
 
 console = Console()
@@ -30,7 +29,7 @@ from src.utils.database import create_db_pool
 from src.agent.artifacts.conversation_history import Conversation
 from src.agent.artifacts.permanent_memory import PostgresMemoryStore
 from src.utils.helpers import log_agent_event, select_session_id
-
+from src.utils.context import prepare_agent_input
 
 
 class AgentDecision(BaseModel):
@@ -167,24 +166,26 @@ def run_basic_agent(
     user_message: str,
     registry: ToolRegistry,
     decide_next,
+    *,
+    token_counter: Callable[[str], int],
     max_steps: int = 10,
     max_seconds: float = 10.0,
     allowed_kinds=None,
-    *,
     context: ExecutionContext | None = None,
-    policy: None = None,
+    policy: Any = None,
     max_tool_calls: int | None = None,
     keep_last_messages: int = 10,
+    total_budget_tokens: int = 16000,
+    reserve_output_tokens: int = 1500,
 ) -> dict[str, Any]:
-    """Ejecuta Decide -> Act -> Observe y devuelve respuesta, traza y stop reason."""
+    """Ejecuta Decide -> Act -> Observe con presupuestación previa y sin mutar `Conversation`."""
     observations: list[ToolResult] = []
     trace: list[dict[str, Any]] = []
     started = time.perf_counter()
     tool_calls = 0
 
+    run_id = context.run_id if context is not None else None
     conv = context.conversation if context is not None else None
-    history = conv.as_dicts(keep_last_messages) if conv is not None else None
-
     available_tools = registry.function_declarations(
         context=context,
         policy=policy,
@@ -202,16 +203,34 @@ def run_basic_agent(
                 "stop_reason": "timeout",
             }
 
-        decision = decide_next(
-            client=client,
+        prepared = prepare_agent_input(
             system_prompt=system_prompt,
             user_message=user_message,
             available_tools=available_tools,
             observations=observations,
-            history=history,
+            conversation=conv,
+            token_counter=token_counter,
+            total_budget_tokens=total_budget_tokens,
+            reserve_output_tokens=reserve_output_tokens,
+            keep_last_messages=keep_last_messages,
         )
         trace.append({
-            "run_id": context.run_id if context is not None else None,
+            "run_id": run_id,
+            "step": step,
+            "event": "context_budget",
+            "budget": prepared["budget_report"],
+        })
+
+        decision = decide_next(
+            client=client,
+            system_prompt=prepared["system_prompt"],
+            user_message=prepared["user_message"],
+            available_tools=prepared["available_tools"],
+            observations=prepared["observations"],
+            history=prepared["history"],
+        )
+        trace.append({
+            "run_id": run_id,
             "step": step,
             "event": "decision",
             "decision": sanitize_for_trace(decision.model_dump()),
@@ -220,13 +239,6 @@ def run_basic_agent(
         if decision.action == "final":
             final_text = decision.final_answer or ""
             log_agent_event("final", message=final_text)
-
-            if conv is not None and final_text.strip():
-                conv.add("user", user_message)
-                conv.add("assistant", final_text)
-                if len(conv.messages) > keep_last_messages:
-                    conv.compact(keep_last=keep_last_messages)
-
             return {
                 "answer": final_text,
                 "trace": trace,
@@ -282,7 +294,7 @@ def run_basic_agent(
             result=result,
         )
         trace.append({
-            "run_id": context.run_id if context is not None else None,
+            "run_id": run_id,
             "step": step,
             "event": "observation",
             "tool": decision.tool_name,
@@ -300,12 +312,76 @@ def run_basic_agent(
 
 if __name__ == "__main__":
 
+    def render_budget_trace(trace: list[dict[str, Any]]) -> None:
+        budget_events = [
+            ev for ev in trace
+            if ev.get("event") == "context_budget"
+        ]
+        if not budget_events:
+            return
+
+        table = Table(
+            title="Presupuesto de Contexto por Paso",
+            title_style="bold magenta",
+            header_style="bold cyan",
+            border_style="dim",
+        )
+        table.add_column("Step", justify="right")
+        table.add_column("Uso", justify="right")
+        table.add_column("Fixed", justify="right")
+        table.add_column("Obs", justify="right")
+        table.add_column("Hist", justify="right")
+        table.add_column("Recortes", justify="left")
+
+        cut_details: list[str] = []
+
+        for ev in budget_events:
+            b = ev["budget"]
+            pct = (b["used_input_tokens"] / b["input_budget_tokens"]) * 100
+            color = "green" if pct < 75 else ("yellow" if pct < 95 else "red")
+
+            cuts: list[str] = []
+            if b["history_dropped_messages"]:
+                cuts.append(f"hist -{b['history_dropped_messages']} msgs")
+                cut_details.append(
+                    f"[bold yellow]Step {ev['step']} | History:[/bold yellow] "
+                    f"se descartaron los {b['history_dropped_messages']} mensajes más viejos "
+                    f"(restan {b['history_tokens']} tok en history)."
+                )
+
+            for t in b["observations_truncated"]:
+                cuts.append(f"{t['tool']} ({t['before_tokens']}→{t['after_tokens']})")
+                preview = t.get("preview", "").replace("\n", " ")
+                cut_details.append(
+                    f"[bold red]Step {ev['step']} | Obs [{t['index']}] {t['tool']}[/bold red] "
+                    f"({t['before_tokens']} → {t['after_tokens']} tok)\n"
+                    f"  [dim]Quedó:[/dim] {preview!r}"
+                )
+
+            table.add_row(
+                str(ev["step"]),
+                f"[{color}]{b['used_input_tokens']}/{b['input_budget_tokens']} ({pct:.1f}%)[/{color}]",
+                str(b["fixed_tokens"]),
+                str(b["observations_tokens"]),
+                str(b["history_tokens"]),
+                ", ".join(cuts) if cuts else "[dim]ninguno[/dim]",
+            )
+
+        console.print()
+        console.print(table)
+
+        if cut_details:
+            console.print(
+                Panel(
+                    "\n\n".join(cut_details),
+                    title="[bold red]Detalle de Recortes[/bold red]",
+                    border_style="red",
+                )
+            )
+
     SKILL_DIR = Path(__file__).parent / "skills"
-
     system_prompt_content = agent_skills_system_prompt()
-
     northwind_dw_analytics = SkillLoader(SKILL_DIR)
-
     client = build_provider(settings)
 
     registry = ToolRegistry()
@@ -316,8 +392,8 @@ if __name__ == "__main__":
             name="execute_query_tool",
             description=(
                 "Ejecuta consultas SQL SELECT y guarda el resultado en memoria. "
-                "Devuelve los datos completos si son pocas filas (<= 24) o un 'dataset_id' en modo 'metadata_only' si el volumen es mayor."
-                "Usala cuando necesites obtener y procesar datos de Northwind"
+                "Devuelve los datos completos si son pocas filas (<= 24) o un 'dataset_id' en modo 'metadata_only' si el volumen es mayor. "
+                "Usala cuando necesites obtener y procesar datos de Northwind."
             ),
             kind="read",
             fn=execute_query_tool,
@@ -334,8 +410,8 @@ if __name__ == "__main__":
             name="summarize_dataframe_tool",
             description=(
                 "Inspecciona un dataset en memoria. Permite ver estadísticas globales (describe), "
-                "ordenar por una columna (sort_by) y extraer un rango específico de filas (slice_start y slice_end)."
-                "Usala cuando 'execute_query_tool' no devuelva los datos completos"
+                "ordenar por una columna (sort_by) y extraer un rango específico de filas (slice_start y slice_end). "
+                "Usala cuando 'execute_query_tool' no devuelva los datos completos."
             ),
             kind="read",
             fn=summarize_dataframe_tool,
@@ -352,8 +428,8 @@ if __name__ == "__main__":
             name="create_plotly_chart_tool",
             description=(
                 "Genera un gráfico interactivo a partir de un 'dataset_id' en memoria. "
-                "Consulta previamente la guía de selección de gráficos de la skill para parametrizarlo correctamente." 
-                "Usala cuando el cliente te pida un grafico"
+                "Consulta previamente la guía de selección de gráficos de la skill para parametrizarlo correctamente. "
+                "Usala cuando el cliente te pida un grafico."
             ),
             kind="local_write",
             fn=create_plotly_chart_tool,
@@ -368,8 +444,10 @@ if __name__ == "__main__":
     registry.register(
         Tool(
             name="load_skill_instructions_tool",
-            description=("Carga las instrucciones operativas y flujos de una skill a partir de su nombre exacto."
-                         "Usala cuando necesites enteder como realizar una tarea compleja, analisis a pedido del usuario"),
+            description=(
+                "Carga las instrucciones operativas y flujos de una skill a partir de su nombre exacto. "
+                "Usala cuando necesites entender como realizar una tarea compleja o analisis a pedido del usuario."
+            ),
             kind="read",
             fn=load_skill_instructions_tool,
             args_model=LoadSkillSchema,
@@ -383,8 +461,10 @@ if __name__ == "__main__":
     registry.register(
         Tool(
             name="load_skill_reference_tool",
-            description=("Lee un archivo complementario de referencia o esquema técnico asociado a una skill."
-                         "Usa esta tool cuando necesites instrucciones, definiciones, esquemas, recursos o informacion adicional"),
+            description=(
+                "Lee un archivo complementario de referencia o esquema técnico asociado a una skill. "
+                "Usa esta tool cuando necesites instrucciones, definiciones, esquemas, recursos o informacion adicional."
+            ),
             kind="read",
             fn=load_skill_reference_tool,
             args_model=LoadResourceSchema,
@@ -399,9 +479,9 @@ if __name__ == "__main__":
         Tool(
             name="recall_memory_tool",
             description=(
-                "Recupera memorias activas y durables del usuario como ser preferencias, reglas de negocio, "
-                "definiciones de KPI, correcciones o patrones de análisis"
-                "Usala cuando necesites conocer prefencias, reglas de negocio, correcciones, definiciones impartidas por el usuario"
+                "Recupera memorias activas y durables del usuario como preferencias, reglas de negocio, "
+                "definiciones de KPI, correcciones o patrones de análisis. "
+                "Usala cuando necesites conocer preferencias, reglas de negocio, correcciones o definiciones impartidas por el usuario."
             ),
             kind="read",
             fn=recall_memory_tool,
@@ -417,9 +497,9 @@ if __name__ == "__main__":
         Tool(
             name="save_memory_tool",
             description=(
-                "Guarda una nueva memoria durable como ser preferencias, reglas de negocio, "
-                "definiciones de KPI o correcciones."
-                "Usala cuando necesites guardar una nueva preferencia, regla de negocio, correccion o definicion hecha por el usuario"
+                "Guarda una nueva memoria durable como preferencias, reglas de negocio, "
+                "definiciones de KPI o correcciones. "
+                "Usala cuando necesites guardar una nueva preferencia, regla de negocio, correccion o definicion hecha por el usuario."
             ),
             kind="local_write",
             fn=save_memory_tool,
@@ -436,8 +516,8 @@ if __name__ == "__main__":
             name="supersede_memory_tool",
             description=(
                 "Reemplaza una memoria activa existente por una nueva versión "
-                "cuando el usuario corrige o actualiza una regla, KPI o preferencia."
-                "Usala cuando necesites reemplazar una preferencia, regla de negocio, correccion o definicion vieja por una nueva del usuario"
+                "cuando el usuario corrige o actualiza una regla, KPI o preferencia. "
+                "Usala cuando necesites reemplazar una preferencia, regla de negocio, correccion o definicion vieja por una nueva del usuario."
             ),
             kind="local_write",
             fn=supersede_memory_tool,
@@ -450,6 +530,7 @@ if __name__ == "__main__":
     )
 
     EXIT_COMMANDS = {"salir", "exit", "quit", "q", ":q"}
+    KEEP_LAST_MESSAGES = 10
 
     known_sessions: list[str] = []
     selected_session_id = select_session_id(known_sessions)
@@ -459,12 +540,14 @@ if __name__ == "__main__":
         role="support_agent",
         skill_loaders=[northwind_dw_analytics],
         project_id="northwind",
-        session_id= selected_session_id
+        session_id=selected_session_id,
     ) as support_agent_context:
+        conv = support_agent_context.conversation
+
         console.print(
             Panel.fit(
                 f"[bold cyan]Chat Northwind Analyst[/bold cyan]\n"
-                f"Sesión: [bold]{selected_session_id}[/bold]\n"
+                f"Sesión: [bold]{support_agent_context.session_id}[/bold]\n"
                 f"Escribí [bold]salir[/bold] para terminar.",
                 border_style="cyan",
             )
@@ -494,14 +577,30 @@ if __name__ == "__main__":
                 user_message=user_input,
                 registry=registry,
                 decide_next=decide_next,
+                token_counter=client.count_tokens,
                 max_steps=20,
                 max_seconds=100000,
                 context=support_agent_context,
                 policy=policy,
                 max_tool_calls=10,
+                keep_last_messages=KEEP_LAST_MESSAGES,
+                total_budget_tokens=16000,
+                reserve_output_tokens=1500,
             )
+
+            if (
+                conv is not None
+                and agent_run["stop_reason"] == "final_answer"
+                and agent_run["answer"].strip()
+            ):
+                conv.add("user", user_input)
+                conv.add("assistant", agent_run["answer"])
+                if len(conv.messages) > KEEP_LAST_MESSAGES:
+                    conv.compact(keep_last=KEEP_LAST_MESSAGES)
 
             if agent_run["stop_reason"] != "final_answer":
                 console.print(
                     f"[yellow]Stop reason:[/yellow] {agent_run['stop_reason']}"
                 )
+
+            render_budget_trace(agent_run["trace"])
