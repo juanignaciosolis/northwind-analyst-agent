@@ -25,7 +25,7 @@ from src.settings import settings
 from src.agent.llm import build_provider
 from src.agent.llm.contract import LLMProvider
 from contextlib import contextmanager
-from src.utils.database import create_db_pool
+from src.utils.database import create_db_pool, inspect_db_pool_permissions
 from src.agent.artifacts.conversation_history import Conversation
 from src.agent.artifacts.permanent_memory import PostgresMemoryStore
 from src.utils.helpers import log_agent_event, select_session_id
@@ -130,9 +130,16 @@ def agent_session(
     course_id: str = "",
 ):
     """Administrador de contexto que gestiona la infraestructura de la sesión."""
-    db_pool = create_db_pool()
-    memory_store = PostgresMemoryStore(pool=db_pool, schema="agent_memory")
+    ro_db_pool = None
+    rw_db_pool = None
+
     try:
+        ro_db_pool = create_db_pool(read_only=True)
+        ro_perms = inspect_db_pool_permissions(ro_db_pool, schema="northwind")
+
+        rw_db_pool = create_db_pool(read_only=False)
+        memory_store = PostgresMemoryStore(pool=rw_db_pool, schema="agent_memory")
+
         clean_session_id = session_id.strip() if session_id and session_id.strip() else None
         resolved_session_id = (
             clean_session_id
@@ -140,6 +147,7 @@ def agent_session(
             or f"session_{uuid.uuid4().hex[:8]}"
         )
         conv = conversation or Conversation(session_id=resolved_session_id)
+
         context = ExecutionContext(
             user_id=user_id,
             session_id=resolved_session_id,
@@ -152,14 +160,19 @@ def agent_session(
             run_id=f"run-{user_id}",
             skill_loaders=skill_loaders or [],
             conversation=conv,
-            db_pool=db_pool,
+            db_pool=ro_db_pool,
+            db_user=ro_perms["db_user"],
+            db_has_write_permissions=ro_perms["db_has_write_permissions"],
+            write_db_pool=rw_db_pool,
             memory_store=memory_store,
         )
         yield context
-    finally:
-        if db_pool:
-            db_pool.close()
 
+    finally:
+        if ro_db_pool is not None:
+            ro_db_pool.close()
+        if rw_db_pool is not None:
+            rw_db_pool.close()
 def run_basic_agent(
     client: LLMProvider,
     system_prompt: str | None,

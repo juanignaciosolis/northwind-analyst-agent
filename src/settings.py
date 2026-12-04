@@ -27,6 +27,9 @@ class Settings(BaseSettings):
     db_name: str = "Northwind"
     db_port: int = 5432
     db_host: str = "localhost"
+
+    db_ro_user: str = "northwind_readonly"
+    db_ro_password: SecretStr | None = None
     
     db_pool_min_connections: int = 2
     db_pool_max_connections: int = 10
@@ -95,11 +98,14 @@ class Settings(BaseSettings):
 
     def get_db_password(self) -> str | None:
         if self.db_password:
-            return self.db_password.get_secret_value() if self.db_password else None    
+            return self.db_password.get_secret_value() if self.db_password else None  
+
+    def get_db_ro_password(self) -> str:
+        return self.db_ro_password.get_secret_value() if self.db_ro_password else None
 
     def safe_dict(self) -> dict:
         """Devuelve configuración apta para logs, sin revelar keys ni passwords."""
-        data = self.model_dump(exclude={"gemini_api_key","openai_api_key","db_password"})
+        data = self.model_dump(exclude={"gemini_api_key","openai_api_key","db_password","db_ro_password"})
         data["gemini_api_key"] = "***configurada***" if self.gemini_api_key else None
         data["openai_api_key"] = "***configurada***" if self.openai_api_key else None
         data["db_password"] = "***configurada***" if self.db_password else None

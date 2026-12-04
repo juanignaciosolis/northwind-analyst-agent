@@ -1,19 +1,19 @@
 import logging
 from logging import Logger
-
-logger: Logger = logging.getLogger(__name__)
-
 import os
-import logging
+from typing import Any
+
+import pandas as pd
 import psycopg2
-from psycopg2 import OperationalError, ProgrammingError, DataError, Error
+from psycopg2 import DataError, Error, OperationalError, ProgrammingError
 from psycopg2.extensions import connection as PGConnection
 from psycopg_pool import ConnectionPool
 from dotenv import load_dotenv
-import pandas as pd
+
 from src.settings import settings
 
-#load_dotenv()
+logger: Logger = logging.getLogger(__name__)
+
 
 class DatabaseManager:
     def __init__(self):
@@ -59,6 +59,7 @@ class DatabaseManager:
             logger.error(f"Error en consulta: {e}")
             raise e
 
+
 def clean_sql_query(raw_query: str) -> str | None:
     """
     Limpia los bloques de código Markdown y normaliza los saltos de línea
@@ -66,39 +67,55 @@ def clean_sql_query(raw_query: str) -> str | None:
     """
     if not raw_query or not isinstance(raw_query, str):
         return None
-    
+
     clean_query = raw_query.strip()
-    
+
     if clean_query.startswith("```sql"):
         clean_query = clean_query[6:]
     elif clean_query.startswith("```"):
         clean_query = clean_query[3:]
-        
+
     if clean_query.endswith("```"):
         clean_query = clean_query[:-3]
-        
+
     clean_query = clean_query.strip()
-    
     clean_query = clean_query.replace("\n", " ")
-    
+
     while "  " in clean_query:
         clean_query = clean_query.replace("  ", " ")
-        
+
     return clean_query.strip()
 
 
-def create_db_pool() -> ConnectionPool:
-    """Crea y devuelve una nueva instancia explícita del ConnectionPool."""
-    logger.info("Creando ConnectionPool a la base de datos...")
+def create_db_pool(read_only: bool = False) -> ConnectionPool:
+    """Crea y devuelve una nueva instancia explícita del ConnectionPool.
+
+    Args:
+        read_only: Si es True, conecta con el rol de solo lectura sobre el schema
+            `northwind` y fuerza `default_transaction_read_only=on`. Si es False,
+            usa las credenciales administrativas con acceso a `agent_memory`.
+    """
+    if read_only:
+        user = settings.db_ro_user
+        password = settings.get_db_ro_password()
+        options = "-c search_path=northwind,public -c default_transaction_read_only=on"
+        mode_label = "READ-ONLY"
+    else:
+        user = settings.db_user
+        password = settings.get_db_password()
+        options = "-c search_path=northwind,agent_memory,public"
+        mode_label = "READ-WRITE"
+
+    logger.info(f"Creando ConnectionPool [{mode_label}] como usuario '{user}'...")
     return ConnectionPool(
         conninfo="",
         kwargs={
             "host": settings.db_host,
             "dbname": settings.db_name,
-            "user": settings.db_user,
-            "password": settings.get_db_password(),
+            "user": user,
+            "password": password,
             "port": settings.db_port,
-            "options": "-c search_path=northwind,agent_memory,public",
+            "options": options,
         },
         min_size=settings.db_pool_min_connections,
         max_size=settings.db_pool_max_connections,
@@ -106,3 +123,50 @@ def create_db_pool() -> ConnectionPool:
         open=True,
     )
 
+def inspect_db_pool_permissions(
+    pool: ConnectionPool,
+    schema: str = "northwind",
+) -> dict[str, Any]:
+    """Inspecciona una sola vez en PostgreSQL si el usuario del pool tiene permisos de escritura."""
+    with pool.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT
+                    current_user AS db_user,
+                    current_setting('transaction_read_only') = 'on' AS is_tx_read_only,
+                    (
+                        SELECT rolsuper
+                        FROM pg_catalog.pg_roles
+                        WHERE rolname = current_user
+                    ) AS is_superuser,
+                    has_schema_privilege(current_user, %s, 'CREATE') AS can_create_in_schema,
+                    COALESCE((
+                        SELECT bool_or(
+                            has_table_privilege(
+                                current_user,
+                                quote_ident(table_schema) || '.' || quote_ident(table_name),
+                                'INSERT,UPDATE,DELETE,TRUNCATE'
+                            )
+                        )
+                        FROM information_schema.tables
+                        WHERE table_schema = %s
+                    ), false) AS can_write_tables;
+                """,
+                (schema, schema),
+            )
+            row = cur.fetchone()
+
+    if not row:
+        raise RuntimeError("No se pudieron inspeccionar los permisos del pool en PostgreSQL.")
+
+    db_user, is_tx_read_only, is_superuser, can_create, can_write_tables = row
+    has_write_permissions = bool(
+        is_superuser or can_create or can_write_tables or not is_tx_read_only
+    )
+
+    return {
+        "db_user": str(db_user),
+        "db_has_write_permissions": has_write_permissions,
+        "is_tx_read_only": bool(is_tx_read_only),
+    }

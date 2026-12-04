@@ -1,29 +1,24 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout
+from pathlib import Path
 from time import perf_counter, sleep
 from typing import Any, Callable, Literal
-from pydantic import BaseModel, ConfigDict, Field, model_validator
-from typing_extensions import Self
-from psycopg_pool import ConnectionPool
-from psycopg.rows import dict_row
-import pandas as pd
-import uuid
+import inspect
 import json
+import re
+import uuid
+
+import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
-from pathlib import Path
-import inspect
+from psycopg.errors import QueryCanceled
+from psycopg_pool import ConnectionPool
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from typing_extensions import Self
 
-
-
-from pydantic import BaseModel, Field, ValidationError
-
-from src.agent.artifacts.data_memory import InMemoryDataStore
 from src.agent.artifacts.conversation_history import Conversation
-
-from src.agent.skills.skills import SkillLoader
-from src.utils.database import create_db_pool
+from src.agent.artifacts.data_memory import InMemoryDataStore
 from src.agent.artifacts.permanent_memory import (
     ALLOWED_MEMORY_KINDS,
     MemoryCandidate,
@@ -31,6 +26,9 @@ from src.agent.artifacts.permanent_memory import (
     PostgresMemoryStore,
     evaluate_write,
 )
+from src.agent.skills.skills import SkillLoader
+from src.settings import settings
+from src.utils.database import create_db_pool, inspect_db_pool_permissions
 
 
 ToolKind = Literal[
@@ -45,8 +43,145 @@ ToolKind = Literal[
 Role = Literal["viewer", "support_agent", "admin"]
 
 VALID_TOOL_KINDS = {
-    "read", "compute", "local_write", "draft", "external_effect", "write"
+    "read",
+    "compute",
+    "local_write",
+    "draft",
+    "external_effect",
+    "write",
 }
+
+FORBIDDEN_SQL_KEYWORDS = {
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "DROP",
+    "CREATE",
+    "ALTER",
+    "TRUNCATE",
+    "REPLACE",
+    "MERGE",
+    "UPSERT",
+    "GRANT",
+    "REVOKE",
+    "SET",
+    "RESET",
+    "COPY",
+    "VACUUM",
+    "ANALYZE",
+    "CLUSTER",
+    "REINDEX",
+    "LOCK",
+    "CALL",
+    "DO",
+    "EXECUTE",
+    "PREPARE",
+    "DEALLOCATE",
+    "BEGIN",
+    "COMMIT",
+    "ROLLBACK",
+    "SAVEPOINT",
+    "INTO",  # Bloquea SELECT ... INTO nueva_tabla
+}
+
+DANGEROUS_SQL_PATTERNS = [
+    re.compile(r"\bFOR\s+(NO\s+KEY\s+)?(UPDATE|SHARE)\b", re.IGNORECASE),
+    re.compile(r"\bagent_memory\b", re.IGNORECASE),
+    re.compile(
+        r"\b(pg_sleep|set_config|pg_terminate_backend|pg_cancel_backend|"
+        r"pg_reload_conf|lo_import|lo_export|lo_unlink|dblink|dblink_exec)\s*\(",
+        re.IGNORECASE,
+    ),
+]
+
+
+def validate_readonly_select_sql(query: str) -> str | None:
+    """Valida que la consulta sea una única sentencia SELECT ... FROM de solo lectura.
+
+    Returns:
+        `None` si cumple la política; mensaje descriptivo del rechazo en caso contrario.
+    """
+    if not query or not query.strip():
+        return "Política SQL: la consulta está vacía."
+
+    # 1. Eliminar comentarios de bloque y de línea para evitar evasiones
+    cleaned = re.sub(r"/\*.*?\*/", " ", query, flags=re.DOTALL)
+    cleaned = re.sub(r"--[^\r\n]*", " ", cleaned).strip()
+
+    # 2. Rechazar múltiples sentencias separadas por ';'
+    without_trailing_semi = cleaned.rstrip(";").strip()
+    if ";" in without_trailing_semi:
+        return "Política SQL: no se permiten múltiples sentencias separadas por ';'."
+
+    # 3. Neutralizar literales e identificadores entrecomillados (evita falsos positivos)
+    sanitized = re.sub(r"'(?:''|[^'])*'", "''", without_trailing_semi)
+    sanitized = re.sub(r'"(?:""|[^"])*"', '""', sanitized)
+
+    tokens = re.findall(r"\b[A-Z_]+\b", sanitized.upper())
+    if not tokens:
+        return "Política SQL: la consulta no contiene instrucciones válidas."
+
+    # 4. Exigir inicio con SELECT o CTE (WITH ... SELECT) y presencia explícita de SELECT y FROM
+    if tokens[0] not in {"SELECT", "WITH"}:
+        return (
+            f"Política SQL: solo se permiten sentencias SELECT ... FROM "
+            f"(se recibió '{tokens[0]}')."
+        )
+
+    token_set = set(tokens)
+    if "SELECT" not in token_set or "FROM" not in token_set:
+        return "Política SQL: toda consulta debe contener explícitamente SELECT y FROM."
+
+    # 5. Bloquear comandos de escritura, DDL, sesión o transacción
+    forbidden_found = sorted(token_set & FORBIDDEN_SQL_KEYWORDS)
+    if forbidden_found:
+        return (
+            f"Política SQL: palabras clave prohibidas en modo lectura: "
+            f"{', '.join(forbidden_found)}."
+        )
+
+    # 6. Bloquear cláusulas de bloqueo de filas, funciones peligrosas y acceso a agent_memory
+    for pattern in DANGEROUS_SQL_PATTERNS:
+        if pattern.search(sanitized):
+            return "Política SQL: la consulta usa cláusulas, funciones o esquemas no permitidos."
+
+    return None
+
+
+def _collect_plan_nodes(plan_node: dict[str, Any]) -> list[str]:
+    """Recorre recursivamente el árbol de EXPLAIN y devuelve los tipos de nodo."""
+    nodes = [plan_node.get("Node Type", "Unknown")]
+    for subplan in plan_node.get("Plans", []):
+        nodes.extend(_collect_plan_nodes(subplan))
+    return nodes
+
+
+def inspect_query_plan(
+    pool: ConnectionPool,
+    query: str,
+    *,
+    cost_to_ms_factor: float = 0.2,
+) -> dict[str, Any]:
+    """Ejecuta EXPLAIN (FORMAT JSON) sin ANALYZE y devuelve filas y tiempo estimado."""
+    clean_query = query.strip().rstrip(";")
+    with pool.connection() as conn:
+        with conn.transaction():
+            with conn.cursor() as cur:
+                cur.execute("SET TRANSACTION READ ONLY;")
+                cur.execute(f"EXPLAIN (FORMAT JSON) {clean_query};")
+                raw_plan = cur.fetchone()[0]
+
+    plan_node = raw_plan[0]["Plan"]
+    total_cost = float(plan_node.get("Total Cost", 0.0))
+    plan_rows = int(plan_node.get("Plan Rows", 0))
+    estimated_latency_ms = round(total_cost * cost_to_ms_factor, 2)
+
+    return {
+        "node_types": _collect_plan_nodes(plan_node),
+        "total_cost": total_cost,
+        "plan_rows": plan_rows,
+        "estimated_latency_ms": estimated_latency_ms,
+    }
 
 
 class ExecutionContext(BaseModel):
@@ -60,9 +195,16 @@ class ExecutionContext(BaseModel):
     allow_drafts: bool = False
     allow_external_writes: bool = False
     run_id: str = "run-local"
-    session_id: str 
+    session_id: str
 
+    # Pool analítico (solo lectura) + estado verificado al iniciar la sesión
     db_pool: ConnectionPool | None = Field(default=None, exclude=True)
+    db_user: str = ""
+    db_has_write_permissions: bool = True  # Fail-closed: asume escritura si no se verificó
+    query_timeout_ms: int = 3000  # Límite de tiempo real antes de disparar HITL
+
+    # Pool separado con escritura exclusivo para agent_memory
+    write_db_pool: ConnectionPool | None = Field(default=None, exclude=True)
 
     skill_loaders: list[SkillLoader] = Field(default_factory=list, exclude=True)
 
@@ -77,6 +219,7 @@ class ExecutionContext(BaseModel):
     project_id: str = ""
     course_id: str = ""
 
+
 class ToolCall(BaseModel):
     """Solicitud estructurada propuesta por el modelo/router: Tool + argumentos."""
 
@@ -90,6 +233,7 @@ class ToolResult(BaseModel):
     ok: bool
     content: str
     metadata: dict[str, Any] = Field(default_factory=dict)
+
 
 class RetryableToolError(RuntimeError):
     """Marca explícitamente un fallo transitorio que sí admite retry automático."""
@@ -114,29 +258,8 @@ class Tool:
         backoff_s: float = 0.05,
         idempotent: bool = True,
         visible_roles: set[Role] | None = None,
-        authorize: AuthorizationGuard | None = None
+        authorize: AuthorizationGuard | None = None,
     ):
-        """Configura una Tool y sus controles operativos.
-
-        Args:
-            name: Identificador estable usado en Tool Calls.
-            description: Instrucción model-facing sobre propósito y uso.
-            kind: Categoría usada por Policy para mínimo privilegio.
-            fn: Handler Python que ejecuta la capacidad.
-            args_model: Schema Pydantic de entrada; `None` acepta un dict libre.
-            timeout_s: Máximo de espera del runtime para una ejecución.
-            retries: Cantidad de reintentos para `RetryableToolError`.
-            backoff_s: Espera base entre reintentos.
-            idempotent: Indica si repetir la operación es seguro.
-            visible_roles: Roles que pueden ver la Tool; `None` no agrega filtro.
-            authorize: Guard opcional para autorizar una llamada concreta.
-
-        Returns:
-            None. Deja configurado el contrato.
-
-        Raises:
-            ValueError: Si la configuración operativa es insegura o inválida.
-        """
         if kind not in VALID_TOOL_KINDS:
             raise ValueError(f"{name}: kind desconocido: {kind}.")
         if timeout_s <= 0:
@@ -169,21 +292,13 @@ class Tool:
         return self.kind
 
     def function_declaration(self) -> dict:
-        """Construye el contrato model-facing para Function Calling.
-
-        Returns:
-            Diccionario con `name`, `description` y JSON Schema de parámetros.
-
-        El handler, los permisos y los controles operativos no se exponen al modelo:
-        siguen siendo responsabilidad de la aplicación.
-        """
+        """Construye el contrato model-facing para Function Calling."""
         parameters = (
             self.args_model.model_json_schema()
             if self.args_model
             else {"type": "object", "properties": {}}
         )
 
-        # Los `title` de Pydantic aportan poco al modelo y agregan ruido visual.
         parameters.pop("title", None)
         for prop in parameters.get("properties", {}).values():
             prop.pop("title", None)
@@ -196,7 +311,7 @@ class Tool:
 
 
 class ToolPolicy:
-    """Decide qué Tools son visibles y autoriza llamadas concretas."""
+    """Gobierna visibilidad de tools, autorización previa a la ejecución y umbrales HITL."""
 
     KINDS_BY_ROLE = {
         "viewer": {"read", "compute", "local_write"},
@@ -217,68 +332,45 @@ class ToolPolicy:
         },
     }
 
+    MEMORY_TOOLS = {
+        "recall_memory_tool",
+        "save_memory_tool",
+        "supersede_memory_tool",
+    }
+
+    def __init__(
+        self,
+        *,
+        expected_ro_user: str | None = None,
+        hitl_max_estimated_latency_ms: float = 2000.0,
+        hitl_max_estimated_rows: int = 50000,
+        cost_to_ms_factor: float = 0.2,
+        default_statement_timeout_ms: int = 3000,
+        approved_statement_timeout_ms: int = 30000,
+    ):
+        self.expected_ro_user = expected_ro_user
+        self.hitl_max_estimated_latency_ms = hitl_max_estimated_latency_ms
+        self.hitl_max_estimated_rows = hitl_max_estimated_rows
+        self.cost_to_ms_factor = cost_to_ms_factor
+        self.default_statement_timeout_ms = default_statement_timeout_ms
+        self.approved_statement_timeout_ms = approved_statement_timeout_ms
+
     def allowed_tools(
         self,
         registry: "ToolRegistry",
         context: ExecutionContext,
     ) -> list[Tool]:
-        """Filtra las Tools visibles para un contexto.
-
-        Args:
-            registry: Registry completo de capacidades.
-            context: Contexto confiable de usuario, rol y flags.
-
-        Returns:
-            Lista de Tools que el modelo puede ver en ese contexto.
-        """
         return self.allowed_tools_from_list(
             list(registry.tools.values()),
             context,
         )
-
-    def authorize(
-        self,
-        context: ExecutionContext,
-        tool: Tool,
-        args: dict[str, Any],
-    ) -> str | None:
-        """Autoriza una llamada concreta después de validar argumentos.
-
-        Args:
-            context: Contexto confiable de ejecución.
-            tool: Tool ya resuelta por el Registry.
-            args: Argumentos ya validados por Pydantic.
-
-        Returns:
-            `None` si la llamada está autorizada; texto explicativo si se rechaza.
-        """
-        visible = {
-            item.name
-            for item in self.allowed_tools_from_list([tool], context)
-        }
-        if tool.name not in visible:
-            return "La Tool no está habilitada para este contexto."
-
-        if tool.authorize_guard is not None:
-            return tool.authorize_guard(context, args)
-
-        return None
 
     def allowed_tools_from_list(
         self,
         tools: list[Tool],
         context: ExecutionContext,
     ) -> list[Tool]:
-        """Aplica reglas de rol, flags y visibilidad a una lista de Tools.
-
-        Args:
-            tools: Capacidades candidatas.
-            context: Contexto confiable de ejecución.
-
-        Returns:
-            Subconjunto visible según mínimo privilegio.
-        """
-        allowed_kinds = set(self.KINDS_BY_ROLE[context.role])
+        allowed_kinds = set(self.KINDS_BY_ROLE.get(context.role, set()))
 
         if not context.allow_drafts:
             allowed_kinds.discard("draft")
@@ -297,6 +389,81 @@ class ToolPolicy:
             )
         ]
 
+    def authorize(
+        self,
+        context: ExecutionContext,
+        tool: Tool,
+        args: dict[str, Any],
+    ) -> str | None:
+        """Evalúa todas las reglas de autorización antes de ejecutar la tool."""
+        visible = {
+            item.name for item in self.allowed_tools_from_list([tool], context)
+        }
+        if tool.name not in visible:
+            return f"La Tool '{tool.name}' no está habilitada para el rol '{context.role}'."
+
+        if tool.name == "execute_query_tool":
+            # 1. Verificar que exista pool analítico y que la sesión no tenga permisos de escritura
+            if context.db_pool is None:
+                return "Política DB: no hay `db_pool` configurado en el contexto."
+
+            if context.db_has_write_permissions:
+                return (
+                    f"Política DB: el usuario '{context.db_user or 'desconocido'}' "
+                    "tiene permisos de escritura o no fue verificado como solo lectura."
+                )
+
+            if self.expected_ro_user and context.db_user != self.expected_ro_user:
+                return (
+                    f"Política DB: usuario '{context.db_user}' no autorizado; "
+                    f"se exige '{self.expected_ro_user}'."
+                )
+
+            # 2. Verificar que la sentencia sea estrictamente SELECT ... FROM
+            sql_error = validate_readonly_select_sql(args.get("query", ""))
+            if sql_error:
+                return sql_error
+
+        elif tool.name in self.MEMORY_TOOLS:
+            if context.memory_store is None and context.write_db_pool is None:
+                return (
+                    "Política DB: no hay `memory_store` ni `write_db_pool` configurado "
+                    "para operar sobre `agent_memory`."
+                )
+
+        if tool.authorize_guard is not None:
+            return tool.authorize_guard(context, args)
+
+        return None
+
+    def estimate_latency_ms(self, total_cost: float) -> float:
+        """Estima el tiempo de ejecución en milisegundos a partir del costo del planificador."""
+        return round(total_cost * self.cost_to_ms_factor, 2)
+
+    def requires_query_hitl(self, explain_metrics: dict[str, Any]) -> tuple[bool, str]:
+        """Evalúa si el plan supera el umbral de tiempo estimado o de filas estimadas."""
+        plan_rows = int(explain_metrics.get("plan_rows", 0))
+
+        if "estimated_latency_ms" in explain_metrics:
+            estimated_latency_ms = float(explain_metrics["estimated_latency_ms"])
+        else:
+            total_cost = float(explain_metrics.get("total_cost", 0.0))
+            estimated_latency_ms = self.estimate_latency_ms(total_cost)
+
+        reasons: list[str] = []
+        if estimated_latency_ms > self.hitl_max_estimated_latency_ms:
+            reasons.append(
+                f"tiempo estimado del plan ({estimated_latency_ms:,.0f} ms / {estimated_latency_ms / 1000:.2f} s) "
+                f"supera el umbral ({self.hitl_max_estimated_latency_ms:,.0f} ms / {self.hitl_max_estimated_latency_ms / 1000:.2f} s)"
+            )
+        if plan_rows > self.hitl_max_estimated_rows:
+            reasons.append(
+                f"filas estimadas del plan ({plan_rows:,}) superan el umbral ({self.hitl_max_estimated_rows:,})"
+            )
+
+        if reasons:
+            return True, "; ".join(reasons)
+        return False, ""
 
 
 class ToolRegistry:
@@ -305,21 +472,9 @@ class ToolRegistry:
     DEFAULT_ALLOWED_KINDS: set[ToolKind] = {"read", "compute", "local_write"}
 
     def __init__(self):
-        """Crea un registry vacío indexado por nombre de Tool."""
         self.tools: dict[str, Tool] = {}
 
     def register(self, tool: Tool) -> None:
-        """Registra una Tool sin permitir nombres duplicados.
-
-        Args:
-            tool: Contrato completo que se quiere incorporar.
-
-        Returns:
-            None.
-
-        Raises:
-            ValueError: Si el nombre ya estaba registrado.
-        """
         if tool.name in self.tools:
             raise ValueError(f"Tool duplicada: {tool.name}")
         self.tools[tool.name] = tool
@@ -331,17 +486,6 @@ class ToolRegistry:
         context: ExecutionContext | None = None,
         policy: ToolPolicy | None = None,
     ) -> list[Tool]:
-        """Devuelve las Tools visibles por lista de kinds o por Policy.
-
-        Args:
-            allowed_kinds: Filtro simple para demos sin contexto. Un set vacío
-                significa explícitamente "ninguna Tool".
-            context: Contexto confiable, usado junto con `policy`.
-            policy: Policy que calcula mínimo privilegio.
-
-        Returns:
-            Lista de Tools disponibles para el modo elegido.
-        """
         if (context is None) != (policy is None):
             raise ValueError("context y policy deben proporcionarse juntos.")
 
@@ -366,11 +510,6 @@ class ToolRegistry:
         context: ExecutionContext | None = None,
         policy: ToolPolicy | None = None,
     ) -> list[dict]:
-        """Convierte las Tools visibles en declaraciones para el modelo.
-
-        Returns:
-            Lista de contratos model-facing; nunca incluye handlers ni permisos.
-        """
         return [
             tool.function_declaration()
             for tool in self.available_tools(
@@ -388,21 +527,6 @@ class ToolRegistry:
         context: ExecutionContext | None = None,
         policy: ToolPolicy | None = None,
     ) -> ToolResult:
-        """Ejecuta un Tool Call atravesando todas las capas del runtime.
-
-        Args:
-            call: Nombre y argumentos propuestos por el agente.
-            allowed_kinds: Filtro simple para demos sin Policy.
-            context: Contexto confiable de ejecución.
-            policy: Reglas de availability y authorization.
-
-        Returns:elf.tools: dict[str, Tool]
-            `ToolResult` exitoso o un error controlado. Las excepciones esperables
-            no escapan al Agent Loop.
-
-        Orden de controles:
-            Registry → Availability → Validation → Authorization → Execution.
-        """
         if (context is None) != (policy is None):
             raise ValueError("context y policy deben proporcionarse juntos.")
 
@@ -477,7 +601,17 @@ class ToolRegistry:
                     },
                 )
 
-        # 5. Execution. Solo `RetryableToolError` habilita un nuevo intento.
+        # 5. Execution. Garantizar que el hilo espere al menos el statement_timeout de PostgreSQL
+        effective_timeout_s = tool.timeout_s
+        if (
+            tool.name == "execute_query_tool"
+            and context is not None
+            and getattr(context, "query_timeout_ms", None)
+        ):
+            effective_timeout_s = max(
+                tool.timeout_s, (context.query_timeout_ms / 1000.0) + 2.0
+            )
+
         last_retryable_error: RetryableToolError | None = None
 
         sig = inspect.signature(tool.fn)
@@ -487,7 +621,6 @@ class ToolRegistry:
 
         for attempt in range(1, tool.retries + 2):
             if attempt > 1:
-                # Backoff exponencial mínimo para recordar C3.
                 sleep(tool.backoff_s * (2 ** (attempt - 2)))
 
             executor = ThreadPoolExecutor(max_workers=1)
@@ -495,11 +628,9 @@ class ToolRegistry:
 
             try:
                 future = executor.submit(tool.fn, args, **fn_kwargs)
-                raw_result = future.result(timeout=tool.timeout_s)
+                raw_result = future.result(timeout=effective_timeout_s)
                 elapsed_ms = (perf_counter() - started) * 1000
 
-                # El output contract también se valida. Un handler que devuelve
-                # otra forma no debe contaminar el resto del loop.
                 try:
                     result = ToolResult.model_validate(raw_result)
                 except ValidationError as exc:
@@ -524,9 +655,6 @@ class ToolRegistry:
                 return result
 
             except FuturesTimeout:
-                # Cancelar la espera NO garantiza detener un thread ya iniciado.
-                # El handler debe ser idempotente o diseñarse con cancelación cooperativa.
-                # Por eso un timeout nunca se reintenta automáticamente acá.
                 future.cancel()
                 return ToolResult(
                     ok=False,
@@ -534,7 +662,7 @@ class ToolRegistry:
                     metadata={
                         "error_type": "timeout",
                         "tool": tool.name,
-                        "timeout_s": tool.timeout_s,
+                        "timeout_s": effective_timeout_s,
                         "attempt": attempt,
                     },
                 )
@@ -545,8 +673,6 @@ class ToolRegistry:
                     break
 
             except Exception as exc:
-                # Un error no marcado como transitorio no se repite: podría ser
-                # determinístico o esconder un bug del handler.
                 return ToolResult(
                     ok=False,
                     content=f"Error controlado: {exc}",
@@ -578,6 +704,7 @@ class QuerySchema(BaseModel):
         description="Consulta SQL de solo lectura a ejecutar contra la base de datos."
     )
 
+
 class SummarizeSchema(BaseModel):
     dataset_id: str | None = Field(
         default=None,
@@ -606,14 +733,14 @@ class SummarizeSchema(BaseModel):
         description="Índice de fila final. El máximo permitido es 30 filas de diferencia.",
     )
 
-    @model_validator(mode='after')
+    @model_validator(mode="after")
     def enforce_slice_limits(self, interval: int = 30) -> Self:
         if self.slice_end <= self.slice_start:
             raise ValueError("slice_end debe ser mayor a slice_start.")
-        # Clamp automático: si el LLM pide más de 30 filas, lo truncamos de forma segura
         if (self.slice_end - self.slice_start) > interval:
             self.slice_end = self.slice_start + interval
         return self
+
 
 ChartType = Literal[
     "multilineas",
@@ -662,37 +789,39 @@ class CreateChartSchema(BaseModel):
         description="Columnas adicionales para enriquecer el tooltip dinámico al pasar el cursor.",
     )
 
+
 def execute_query_tool(
     args: QuerySchema | dict[str, Any], context: ExecutionContext | None = None
 ) -> ToolResult:
-
     if context is None or context.db_pool is None:
         return ToolResult(
             ok=False,
             content="Error crítico: No hay un pool de base de datos configurado en el contexto.",
-            metadata={"error_type": "NoDatabasePoolError", "name": "execute_query_tool"}
+            metadata={"error_type": "NoDatabasePoolError", "name": "execute_query_tool"},
         )
-    
+
     params = QuerySchema.model_validate(args)
     query = params.query
+    timeout_ms = int(getattr(context, "query_timeout_ms", 3000))
 
     try:
         with context.db_pool.connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute(query)
-                filas = cur.fetchall()
-                columnas = [desc[0] for desc in cur.description]
-                df = pd.DataFrame(filas, columns=columnas)
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    cur.execute("SET TRANSACTION READ ONLY;")
+                    cur.execute(f"SET LOCAL statement_timeout = {timeout_ms};")
+                    cur.execute(query)
+                    filas = cur.fetchall()
+                    columnas = [desc[0] for desc in cur.description]
+                    df = pd.DataFrame(filas, columns=columnas)
 
-        # 1. Guardar el DataFrame completo en el DataStore desacoplado
         dataset_id = "ds_ephemeral"
         if context is not None and hasattr(context, "store"):
-            dataset_id = context.store.add(df=df, query=query, session_id= context.session_id)
+            dataset_id = context.store.add(df=df, query=query, session_id=context.session_id)
 
         total_rows = len(df)
         THRESHOLD_ROWS = 24
 
-        # 2. Lógica híbrida basada en volumen de filas
         if total_rows <= THRESHOLD_ROWS:
             payload = {
                 "dataset_id": dataset_id,
@@ -700,7 +829,7 @@ def execute_query_tool(
                 "columns": columnas,
                 "data": df.to_dict(orient="records"),
                 "status": "complete_data",
-                "message": "Datos completos disponibles."
+                "message": "Datos completos disponibles.",
             }
         else:
             payload = {
@@ -721,8 +850,26 @@ def execute_query_tool(
                 "dataset_id": dataset_id,
                 "total_rows_fetched": total_rows,
                 "columns": columnas,
+                "timeout_ms": timeout_ms,
                 "name": "execute_query_tool",
                 "status": payload["status"],
+            },
+        )
+
+    except QueryCanceled:
+        return ToolResult(
+            ok=False,
+            content=(
+                f"HITL requerido: la consulta superó el límite de tiempo de ejecución "
+                f"({timeout_ms} ms) y fue cancelada por PostgreSQL. "
+                "Solicita aprobación humana para reejecutarla con un timeout extendido."
+            ),
+            metadata={
+                "error_type": "HitlTimeoutExceeded",
+                "hitl_required": True,
+                "hitl_trigger": "execution_timeout",
+                "timeout_ms": timeout_ms,
+                "name": "execute_query_tool",
             },
         )
 
@@ -735,6 +882,7 @@ def execute_query_tool(
                 "name": "execute_query_tool",
             },
         )
+
 
 def summarize_dataframe_tool(
     args: SummarizeSchema | dict[str, Any], context: ExecutionContext | None = None
@@ -773,7 +921,6 @@ def summarize_dataframe_tool(
             "columns": list(df.columns),
         }
 
-        # 1. Estadísticas Descriptivas (Opcional)
         if args.describe_numeric:
             numeric_cols = df.select_dtypes(include=["number"])
             if not numeric_cols.empty:
@@ -783,7 +930,6 @@ def summarize_dataframe_tool(
             else:
                 results["descriptive_statistics"] = "No hay columnas numéricas."
 
-        # 2. Ordenamiento (Opcional)
         view_df = df.copy()
         if args.sort_by:
             if args.sort_by in view_df.columns:
@@ -791,16 +937,14 @@ def summarize_dataframe_tool(
             else:
                 return ToolResult(
                     ok=False,
-                    content=f"La columna '{args.sort_by}' no existe. Válidas: {list(view_df.columns)}"
+                    content=f"La columna '{args.sort_by}' no existe. Válidas: {list(view_df.columns)}",
                 )
 
-        # 3. Slicing (Cortar el dataframe)
-        # Pandas .iloc maneja muy bien si slice_end supera el tamaño real del dataframe
         sliced_df = view_df.iloc[args.slice_start : args.slice_end]
-        
+
         results["data_slice"] = {
             "showing_rows": f"Desde índice {args.slice_start} hasta {args.slice_start + len(sliced_df)}",
-            "data": sliced_df.to_dict(orient="records")
+            "data": sliced_df.to_dict(orient="records"),
         }
 
         return ToolResult(
@@ -816,29 +960,24 @@ def summarize_dataframe_tool(
 def create_plotly_chart_tool(
     args: CreateChartSchema, context: ExecutionContext | None = None
 ) -> ToolResult:
-
     args = CreateChartSchema.model_validate(args)
 
     if context is None or not hasattr(context, "store"):
         return ToolResult(
             ok=False,
             content="Error: No existe un contexto de ejecución activo.",
-            metadata={"error_type": "NoContextAvailable",
-                      "name": "create_plotly_chart_tool"},
+            metadata={"error_type": "NoContextAvailable", "name": "create_plotly_chart_tool"},
         )
 
-    # 1. Recuperar el DataFrame
-    df = context.store.get(dataset_id=args.dataset_id, session_id= context.session_id)
+    df = context.store.get(dataset_id=args.dataset_id, session_id=context.session_id)
     if df is None:
         valid_ids = context.store.list_ids()
         return ToolResult(
             ok=False,
             content=f"Dataset '{args.dataset_id}' no encontrado. IDs disponibles: {valid_ids}",
-            metadata={"error_type": "DatasetNotFound",
-                      "name": "create_plotly_chart_tool"},
+            metadata={"error_type": "DatasetNotFound", "name": "create_plotly_chart_tool"},
         )
 
-    # 2. Validar columnas requeridas
     check_cols = args.dimensions + args.metrics
     if args.filter_column:
         check_cols.append(args.filter_column)
@@ -850,11 +989,9 @@ def create_plotly_chart_tool(
         return ToolResult(
             ok=False,
             content=f"Las siguientes columnas no existen en el dataset: {set(missing)}",
-            metadata={"error_type": "ColumnNotFoundError",
-                      "name": "create_plotly_chart_tool"},
+            metadata={"error_type": "ColumnNotFoundError", "name": "create_plotly_chart_tool"},
         )
 
-    # 3. Preparación de variables de diseño
     color_palette = px.colors.qualitative.Bold
     labels = {}
     if args.x_label:
@@ -863,7 +1000,6 @@ def create_plotly_chart_tool(
         labels["y"] = args.y_label
 
     dim_primary = args.dimensions[0]
-    # Si hay filter_column, esa actúa como partición/color primario para permitir el filtrado
     dim_color = args.filter_column or (
         args.dimensions[1] if len(args.dimensions) > 1 else None
     )
@@ -871,14 +1007,12 @@ def create_plotly_chart_tool(
     metric_primary = args.metrics[0]
     metric_list = args.metrics
 
-    # Configuración de datos para el hover tooltip
     hover_dict = {}
     if args.hover_columns:
         for col in args.hover_columns:
             hover_dict[col] = True
 
     try:
-        # 4. Construcción según chart_type
         if args.chart_type == "lineas":
             fig = px.line(
                 df,
@@ -1021,8 +1155,6 @@ def create_plotly_chart_tool(
                 title=args.title,
             )
 
-        # 5. Generación del Selector/Filtro Interactivo (updatemenus)
-        # Si se especificó una columna de filtro y existen múltiples trazas generadas
         updatemenus = []
         if args.filter_column and len(fig.data) > 1:
             buttons = [
@@ -1043,7 +1175,6 @@ def create_plotly_chart_tool(
             ]
 
             for i, trace in enumerate(fig.data):
-                # Máscara booleana para aislar únicamente la traza seleccionada
                 visibility_mask = [False] * len(fig.data)
                 visibility_mask[i] = True
                 buttons.append(
@@ -1077,11 +1208,8 @@ def create_plotly_chart_tool(
                 )
             )
 
-        # 6. Formato de Tooltips y Estilo Global
-        # Si no es pie chart, aseguramos tooltip interactivo con formato de miles y decimales
         if args.chart_type != "pie chart":
             for trace in fig.data:
-                # Si es barra horizontal, X es la métrica numérica; si no, es Y
                 if "orientation" in trace and trace.orientation == "h":
                     trace.hovertemplate = (
                         "<b>%{y}</b><br>"
@@ -1095,7 +1223,6 @@ def create_plotly_chart_tool(
                         + "<b>%{y:,.2f}</b><extra></extra>"
                     )
 
-        # Ajuste visual general
         fig.update_layout(
             template="plotly_white",
             hovermode="closest",
@@ -1113,7 +1240,6 @@ def create_plotly_chart_tool(
             ),
         )
 
-        # 7. Persistir en disco
         artifacts_dir = Path(__file__).resolve().parent.parent / "artifacts"
         artifacts_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1149,72 +1275,69 @@ def create_plotly_chart_tool(
         return ToolResult(
             ok=False,
             content=f"Error al generar el gráfico con Plotly: {e}",
-            metadata={"error_type": type(e).__name__,
-                      "name": "create_plotly_chart_tool"},
+            metadata={"error_type": type(e).__name__, "name": "create_plotly_chart_tool"},
         )
 
 
 class LoadSkillSchema(BaseModel):
     skill_name: str = Field(
         ...,
-        description="Nombre exacto de la skill a cargar (ej: 'northwind-analytics')."
+        description="Nombre exacto de la skill a cargar (ej: 'northwind-analytics').",
     )
-
     reason: str = Field(
         ...,
         min_length=10,
         max_length=150,
-        description="Breve explicación de por qué se requiere cargar esta skill en este momento del flujo."
+        description="Breve explicación de por qué se requiere cargar esta skill en este momento del flujo.",
     )
+
 
 class LoadResourceSchema(BaseModel):
     skill_name: str = Field(
         ...,
-        description="Nombre exacto de la skill dueña del recurso."
+        description="Nombre exacto de la skill dueña del recurso.",
     )
     relative_path: str = Field(
         ...,
-        description="Ruta relativa del recurso dentro de la skill (ej: 'references/dw-star-schema.md')."
+        description="Ruta relativa del recurso dentro de la skill (ej: 'references/dw-star-schema.md').",
     )
-
     reason: str = Field(
         ...,
         min_length=10,
         max_length=150,
-        description="Breve explicación de por qué se necesita leer este recurso de referencia en este paso."
+        description="Breve explicación de por qué se necesita leer este recurso de referencia en este paso.",
     )
 
 
 def load_skill_instructions_tool(
-    args: LoadSkillSchema | dict[str, Any], 
-    context: ExecutionContext | None = None
+    args: LoadSkillSchema | dict[str, Any],
+    context: ExecutionContext | None = None,
 ) -> ToolResult:
     """Carga únicamente el cuerpo de instrucciones de una Agent Skill buscando en los loaders configurados."""
     params = LoadSkillSchema.model_validate(args)
-    
+
     try:
         loaders = getattr(context, "skill_loaders", [])
         if not loaders:
             return ToolResult(
                 ok=False,
                 content="Error crítico: No hay skill_loaders configurados en el contexto de ejecución.",
-                metadata={"error_type": "NoSkillLoadersError", "name": "load_skill_instructions_tool"}
+                metadata={"error_type": "NoSkillLoadersError", "name": "load_skill_instructions_tool"},
             )
 
         skill_data = None
-        # Iteramos sobre la lista de loaders para encontrar la skill
         for loader in loaders:
             try:
                 skill_data = loader.load(params.skill_name)
-                break  # Si la encuentra y carga con éxito, salimos del ciclo
+                break
             except (ValueError, FileNotFoundError):
-                continue  # Si no está en este loader, probamos con el siguiente
+                continue
 
         if not skill_data:
             return ToolResult(
                 ok=False,
                 content=f"Skill '{params.skill_name}' no encontrada en ninguno de los loaders disponibles.",
-                metadata={"error_type": "SkillNotFoundError", "name": "load_skill_instructions_tool"}
+                metadata={"error_type": "SkillNotFoundError", "name": "load_skill_instructions_tool"},
             )
 
         instructions_text = skill_data.get("instructions", "")
@@ -1225,21 +1348,21 @@ def load_skill_instructions_tool(
             metadata={
                 "name": "load_skill_instructions_tool",
                 "skill": params.skill_name,
-                "status": "success"
-            }
+                "status": "success",
+            },
         )
 
     except Exception as e:
         return ToolResult(
             ok=False,
             content=f"Error al cargar la skill '{params.skill_name}': {e}",
-            metadata={"error_type": type(e).__name__, "name": "load_skill_instructions_tool"}
+            metadata={"error_type": type(e).__name__, "name": "load_skill_instructions_tool"},
         )
 
 
 def load_skill_reference_tool(
-    args: LoadResourceSchema | dict[str, Any], 
-    context: ExecutionContext | None = None
+    args: LoadResourceSchema | dict[str, Any],
+    context: ExecutionContext | None = None,
 ) -> ToolResult:
     """Lee y devuelve únicamente el contenido de un recurso buscando en los loaders configurados."""
     params = LoadResourceSchema.model_validate(args)
@@ -1250,23 +1373,22 @@ def load_skill_reference_tool(
             return ToolResult(
                 ok=False,
                 content="Error crítico: No hay skill_loaders configurados en el contexto de ejecución.",
-                metadata={"error_type": "NoSkillLoadersError", "name": "load_skill_reference_tool"}
+                metadata={"error_type": "NoSkillLoadersError", "name": "load_skill_reference_tool"},
             )
 
         content_text = None
-        # Iteramos sobre la lista de loaders para encontrar el recurso
         for loader in loaders:
             try:
                 content_text = loader.load_resource(params.skill_name, params.relative_path)
-                break  # Si lo encuentra, salimos del ciclo
+                break
             except (ValueError, FileNotFoundError):
-                continue  # Si no está en este loader, probamos con el siguiente
+                continue
 
         if content_text is None:
             return ToolResult(
                 ok=False,
                 content=f"Recurso '{params.relative_path}' de la skill '{params.skill_name}' no encontrado en ningún loader.",
-                metadata={"error_type": "ResourceNotFoundError", "name": "load_skill_reference_tool"}
+                metadata={"error_type": "ResourceNotFoundError", "name": "load_skill_reference_tool"},
             )
 
         return ToolResult(
@@ -1276,15 +1398,15 @@ def load_skill_reference_tool(
                 "name": "load_skill_reference_tool",
                 "skill": params.skill_name,
                 "resource": params.relative_path,
-                "status": "success"
-            }
+                "status": "success",
+            },
         )
 
     except Exception as e:
         return ToolResult(
             ok=False,
             content=f"Error al leer el recurso '{params.relative_path}' de la skill '{params.skill_name}': {e}",
-            metadata={"error_type": type(e).__name__, "name": "load_skill_reference_tool"}
+            metadata={"error_type": type(e).__name__, "name": "load_skill_reference_tool"},
         )
 
 
@@ -1352,9 +1474,9 @@ def _normalize_value(value: Any) -> Any:
 def _resolve_memory_store(context: ExecutionContext) -> PostgresMemoryStore:
     if context.memory_store is not None:
         return context.memory_store
-    if context.db_pool is not None:
-        return PostgresMemoryStore(pool=context.db_pool, schema="agent_memory")
-    raise ValueError("No hay `memory_store` ni `db_pool` configurado en el contexto.")
+    if context.write_db_pool is not None:
+        return PostgresMemoryStore(pool=context.write_db_pool, schema="agent_memory")
+    raise ValueError("No hay `memory_store` ni `write_db_pool` configurado en el contexto.")
 
 
 def _build_scope(context: ExecutionContext) -> MemoryScope:
@@ -1374,10 +1496,10 @@ def recall_memory_tool(
     context: ExecutionContext | None = None,
 ) -> ToolResult:
     tool_name = "recall_memory_tool"
-    if context is None or (context.memory_store is None and context.db_pool is None):
+    if context is None or (context.memory_store is None and context.write_db_pool is None):
         return ToolResult(
             ok=False,
-            content="Error crítico: No hay `memory_store` ni `db_pool` configurado en el contexto.",
+            content="Error crítico: No hay `memory_store` ni `write_db_pool` configurado en el contexto.",
             metadata={"error_type": "NoMemoryStoreError", "name": tool_name},
         )
 
@@ -1426,10 +1548,10 @@ def save_memory_tool(
 ) -> ToolResult:
     """Guarda una nueva memoria durable y confirmada en `agent_memory.memory`."""
     tool_name = "save_memory_tool"
-    if context is None or (context.memory_store is None and context.db_pool is None):
+    if context is None or (context.memory_store is None and context.write_db_pool is None):
         return ToolResult(
             ok=False,
-            content="Error crítico: No hay `memory_store` ni `db_pool` configurado en el contexto.",
+            content="Error crítico: No hay `memory_store` ni `write_db_pool` configurado en el contexto.",
             metadata={"error_type": "NoMemoryStoreError", "name": tool_name},
         )
 
@@ -1524,15 +1646,16 @@ def save_memory_tool(
             metadata={"error_type": type(exc).__name__, "name": tool_name},
         )
 
+
 def supersede_memory_tool(
     args: SupersedeMemoryArgs | dict[str, Any],
     context: ExecutionContext | None = None,
 ) -> ToolResult:
     tool_name = "supersede_memory_tool"
-    if context is None or (context.memory_store is None and context.db_pool is None):
+    if context is None or (context.memory_store is None and context.write_db_pool is None):
         return ToolResult(
             ok=False,
-            content="Error crítico: No hay `memory_store` ni `db_pool` configurado en el contexto.",
+            content="Error crítico: No hay `memory_store` ni `write_db_pool` configurado en el contexto.",
             metadata={"error_type": "NoMemoryStoreError", "name": tool_name},
         )
 
@@ -1610,7 +1733,6 @@ if __name__ == "__main__":
     SKILL_ROOT_PATH = Path(__file__).resolve().parent.parent / "skills"
 
     def show_tool_result(step_name: str, result: ToolResult) -> None:
-        """Imprime el resultado formateado sin romper si el contenido es un mensaje de error plano."""
         print(f"\n>>> {step_name}")
         print(f"OK: {result.ok}")
         try:
@@ -1623,367 +1745,427 @@ if __name__ == "__main__":
         print(f"Metadata: {result.metadata}")
 
     registry = ToolRegistry()
-    policy = ToolPolicy()
+    policy = ToolPolicy(
+        expected_ro_user=settings.db_ro_user,
+        hitl_max_estimated_latency_ms=2000.0,
+        hitl_max_estimated_rows=50000,
+        cost_to_ms_factor=0.2,
+        default_statement_timeout_ms=3000,
+        approved_statement_timeout_ms=30000,
+    )
     northwind_dw_analytics = SkillLoader(SKILL_ROOT_PATH)
 
-    print(SKILL_ROOT_PATH)
-
-    db_pool = create_db_pool()
-    memory_store = PostgresMemoryStore(pool=db_pool, schema="agent_memory")
-
-    viewer_context = ExecutionContext(
-        user_id="viewer-demo",
-        role="viewer",
-        workspace_ids=["support-ops"],
-        project_id="northwind",
-        allow_drafts=False,
-        allow_external_writes=False,
-        run_id="c9-viewer-demo",
-        session_id="sess-viewer-demo",
-        skill_loaders=[northwind_dw_analytics],
-        db_pool=db_pool,
-        memory_store=memory_store,
-    )
-
-    support_agent_context = ExecutionContext(
-        user_id="support-agent-demo",
-        role="support_agent",
-        workspace_ids=["support-ops"],
-        project_id="northwind",
-        allow_drafts=True,
-        allow_external_writes=False,
-        run_id="c9-support-agent-demo",
-        session_id="sess-support-agent-demo",
-        skill_loaders=[northwind_dw_analytics],
-        db_pool=db_pool,
-        memory_store=memory_store,
-    )
-
-    registry.register(
-        Tool(
-            name="execute_query_tool",
-            description=(
-                "Ejecuta una consulta SQL SELECT sobre PostgreSQL y persiste el DataFrame "
-                "resultante en memoria. Devuelve únicamente el 'dataset_id' asignado para ser "
-                "consumido por 'summarize_dataframe_tool' o 'create_plotly_chart_tool'."
-            ),
-            kind="read",
-            fn=execute_query_tool,
-            args_model=QuerySchema,
-            timeout_s=5.0,
-            retries=0,
-            backoff_s=0.05,
-            idempotent=True,
-        )
-    )
-
-    registry.register(
-        Tool(
-            name="summarize_dataframe_tool",
-            description=(
-                "Calcula métricas sobre un dataset en memoria referenciado por su 'dataset_id'. "
-                "Permite aplicar describe_numeric, agregaciones globales (sum, mean, median, min, "
-                "max, count, nunique) o agrupaciones por dimensiones (group_by) con límite de filas."
-            ),
-            kind="read",
-            fn=summarize_dataframe_tool,
-            args_model=SummarizeSchema,
-            timeout_s=5.0,
-            retries=0,
-            backoff_s=0.05,
-            idempotent=True,
-        )
-    )
-
-    registry.register(
-        Tool(
-            name="create_plotly_chart_tool",
-            description=(
-                "Genera gráficos interactivos con Plotly a partir de un 'dataset_id' en memoria. "
-                "Soporta multilíneas, líneas, pie chart, barras horizontales/verticales (simples y apiladas) "
-                "y áreas. Permite configurar dimensiones, métricas, etiquetas, tooltips y un selector de "
-                "filtro interactivo. Exporta el archivo HTML resultante a la carpeta 'artifacts/'."
-            ),
-            kind="local_write",
-            fn=create_plotly_chart_tool,
-            args_model=CreateChartSchema,
-            timeout_s=10.0,
-            retries=0,
-            backoff_s=0.05,
-            idempotent=False,
-        )
-    )
-
-    registry.register(
-        Tool(
-            name="load_skill_instructions_tool",
-            description="Carga las instrucciones operativas y flujos de una Agent Skill a partir de su nombre exacto.",
-            kind="read",
-            fn=load_skill_instructions_tool,
-            args_model=LoadSkillSchema,
-            timeout_s=10.0,
-            retries=0,
-            backoff_s=0.05,
-            idempotent=True,
-        )
-    )
-
-    registry.register(
-        Tool(
-            name="load_skill_reference_tool",
-            description="Lee un archivo complementario de referencia o esquema técnico asociado a una skill.",
-            kind="read",
-            fn=load_skill_reference_tool,
-            args_model=LoadResourceSchema,
-            timeout_s=10.0,
-            retries=0,
-            backoff_s=0.05,
-            idempotent=True,
-        )
-    )
-
-    registry.register(
-        Tool(
-            name="recall_memory_tool",
-            description="Recupera memorias activas y durables del usuario para el contexto actual.",
-            kind="read",
-            fn=recall_memory_tool,
-            args_model=RecallMemoryArgs,
-            timeout_s=5.0,
-            retries=0,
-            backoff_s=0.05,
-            idempotent=True,
-        )
-    )
-
-    registry.register(
-        Tool(
-            name="save_memory_tool",
-            description="Guarda una preferencia, regla de negocio, definición de KPI o corrección durable confirmada.",
-            kind="local_write",
-            fn=save_memory_tool,
-            args_model=SaveMemoryArgs,
-            timeout_s=5.0,
-            retries=0,
-            backoff_s=0.05,
-            idempotent=False,
-        )
-    )
-
-    registry.register(
-        Tool(
-            name="supersede_memory_tool",
-            description="Reemplaza atómicamente una memoria activa existente por una nueva versión.",
-            kind="local_write",
-            fn=supersede_memory_tool,
-            args_model=SupersedeMemoryArgs,
-            timeout_s=5.0,
-            retries=0,
-            backoff_s=0.05,
-            idempotent=False,
-        )
-    )
+    ro_db_pool = create_db_pool(read_only=True)
+    rw_db_pool = create_db_pool(read_only=False)
 
     try:
-        # =====================================================================
-        # 1. Probar execute_query_tool
-        # =====================================================================
-        call_query = ToolCall(
-            tool_name="execute_query_tool",
-            arguments={
-                "query": (
-                    'SELECT d.year AS "Año", ct.countryname AS "País del cliente", '
-                    'ct2.countryname AS "País del proveedor", SUM(s.salesamount) AS "Ventas"\n'
-                    "FROM sales s\n"
-                    "JOIN date d ON s.orderdatekey = d.datekey\n"
-                    "JOIN customer c ON s.customerkey = c.customerkey\n"
-                    "JOIN city cy ON cy.citykey = c.citykey\n"
-                    "JOIN state st ON st.statekey = cy.statekey\n"
-                    "JOIN country ct ON ct.countrykey = st.countrykey\n"
-                    "JOIN supplier sp ON sp.supplierkey = s.supplierkey\n"
-                    "JOIN city cy2 ON cy2.citykey = sp.citykey\n"
-                    "JOIN state st2 ON st2.statekey = cy2.statekey\n"
-                    "JOIN country ct2 ON ct2.countrykey = st2.countrykey\n"
-                    'GROUP BY d.year, ct.countryname, ct2.countryname\n'
-                    'ORDER BY d.year, ct.countryname, ct2.countryname'
+        ro_perms = inspect_db_pool_permissions(ro_db_pool, schema="northwind")
+        memory_store = PostgresMemoryStore(pool=rw_db_pool, schema="agent_memory")
+
+        support_agent_context = ExecutionContext(
+            user_id="support-agent-demo",
+            role="support_agent",
+            workspace_ids=["support-ops"],
+            project_id="northwind",
+            allow_drafts=True,
+            allow_external_writes=False,
+            run_id="c9-support-agent-demo",
+            session_id="sess-support-agent-demo",
+            skill_loaders=[northwind_dw_analytics],
+            db_pool=ro_db_pool,
+            db_user=ro_perms["db_user"],
+            db_has_write_permissions=ro_perms["db_has_write_permissions"],
+            query_timeout_ms=policy.default_statement_timeout_ms,
+            write_db_pool=rw_db_pool,
+            memory_store=memory_store,
+        )
+
+        registry.register(
+            Tool(
+                name="execute_query_tool",
+                description=(
+                    "Ejecuta una consulta SQL SELECT sobre PostgreSQL y persiste el DataFrame "
+                    "resultante en memoria."
                 ),
-            },
-        )
-
-        result_query = registry.run(
-            call_query,
-            context=support_agent_context,
-            policy=policy,
-        )
-        show_tool_result("[1/3] execute_query_tool", result_query)
-
-        if not result_query.ok:
-            raise RuntimeError(
-                f"Fallo en execute_query_tool: {result_query.content}"
+                kind="read",
+                fn=execute_query_tool,
+                args_model=QuerySchema,
+                timeout_s=5.0,
+                retries=0,
+                backoff_s=0.05,
+                idempotent=True,
             )
-
-        dataset_id = json.loads(result_query.content)["dataset_id"]
-
-        # =====================================================================
-        # 2. Probar summarize_dataframe_tool
-        # =====================================================================
-        call_summary = ToolCall(
-            tool_name="summarize_dataframe_tool",
-            arguments={
-                "dataset_id": dataset_id,
-                "group_by": ["País del cliente"],
-                "aggregations": [
-                    {
-                        "column": "Ventas",
-                        "agg": "sum",
-                        "alias": "Ventas_Totales",
-                    },
-                    {
-                        "column": "País del proveedor",
-                        "agg": "nunique",
-                        "alias": "Proveedores_Unicos",
-                    },
-                ],
-                "sort_by": "Ventas",
-                "ascending": False,
-                "limit": 5,
-            },
         )
 
-        result_summary = registry.run(
-            call_summary,
-            context=support_agent_context,
-            policy=policy,
-        )
-        show_tool_result(
-            f"[2/3] summarize_dataframe_tool sobre '{dataset_id}'",
-            result_summary,
-        )
-
-        if not result_summary.ok:
-            raise RuntimeError(
-                f"Fallo en summarize_dataframe_tool: {result_summary.content}"
+        registry.register(
+            Tool(
+                name="summarize_dataframe_tool",
+                description="Calcula métricas y extrae filas de un dataset en memoria referenciado por su 'dataset_id'.",
+                kind="read",
+                fn=summarize_dataframe_tool,
+                args_model=SummarizeSchema,
+                timeout_s=5.0,
+                retries=0,
+                backoff_s=0.05,
+                idempotent=True,
             )
-
-        # =====================================================================
-        # 3. Probar create_plotly_chart_tool
-        # =====================================================================
-        call_chart = ToolCall(
-            tool_name="create_plotly_chart_tool",
-            arguments={
-                "dataset_id": dataset_id,
-                "chart_type": "column bar",
-                "dimensions": ["País del cliente"],
-                "metrics": ["Ventas"],
-                "filter_column": "Año",
-                "hover_columns": ["País del proveedor"],
-                "title": "Ventas por País del Cliente con Filtro de Año",
-                "x_label": "País del Cliente",
-                "y_label": "Monto Total de Ventas",
-            },
         )
 
-        result_chart = registry.run(
-            call_chart,
-            context=support_agent_context,
-            policy=policy,
+        registry.register(
+            Tool(
+                name="create_plotly_chart_tool",
+                description="Genera gráficos interactivos con Plotly a partir de un 'dataset_id' en memoria.",
+                kind="local_write",
+                fn=create_plotly_chart_tool,
+                args_model=CreateChartSchema,
+                timeout_s=10.0,
+                retries=0,
+                backoff_s=0.05,
+                idempotent=False,
+            )
         )
-        show_tool_result(
-            f"[3/3] create_plotly_chart_tool sobre '{dataset_id}'", result_chart
+
+        registry.register(
+            Tool(
+                name="load_skill_instructions_tool",
+                description="Carga las instrucciones operativas y flujos de una Agent Skill a partir de su nombre exacto.",
+                kind="read",
+                fn=load_skill_instructions_tool,
+                args_model=LoadSkillSchema,
+                timeout_s=10.0,
+                retries=0,
+                backoff_s=0.05,
+                idempotent=True,
+            )
+        )
+
+        registry.register(
+            Tool(
+                name="load_skill_reference_tool",
+                description="Lee un archivo complementario de referencia o esquema técnico asociado a una skill.",
+                kind="read",
+                fn=load_skill_reference_tool,
+                args_model=LoadResourceSchema,
+                timeout_s=10.0,
+                retries=0,
+                backoff_s=0.05,
+                idempotent=True,
+            )
+        )
+
+        registry.register(
+            Tool(
+                name="recall_memory_tool",
+                description="Recupera memorias activas y durables del usuario para el contexto actual.",
+                kind="read",
+                fn=recall_memory_tool,
+                args_model=RecallMemoryArgs,
+                timeout_s=5.0,
+                retries=0,
+                backoff_s=0.05,
+                idempotent=True,
+            )
+        )
+
+        registry.register(
+            Tool(
+                name="save_memory_tool",
+                description="Guarda una preferencia, regla de negocio, definición de KPI o corrección durable confirmada.",
+                kind="local_write",
+                fn=save_memory_tool,
+                args_model=SaveMemoryArgs,
+                timeout_s=5.0,
+                retries=0,
+                backoff_s=0.05,
+                idempotent=False,
+            )
+        )
+
+        registry.register(
+            Tool(
+                name="supersede_memory_tool",
+                description="Reemplaza atómicamente una memoria activa existente por una nueva versión.",
+                kind="local_write",
+                fn=supersede_memory_tool,
+                args_model=SupersedeMemoryArgs,
+                timeout_s=5.0,
+                retries=0,
+                backoff_s=0.05,
+                idempotent=False,
+            )
         )
 
         # =====================================================================
-        # 4. Probar load_skill_instructions_tool
+        # 1. POLÍTICAS DE SEGURIDAD SQL Y PERMISOS DE DB
         # =====================================================================
-        call_skill = ToolCall(
-            tool_name="load_skill_instructions_tool",
-            arguments={
-                "skill_name": "northwind-dw-analytics",
-                "reason": "Necesito consultar las instrucciones operativas para guiar el flujo analítico.",
-            },
-        )
-
-        result_skill = registry.run(
-            call_skill,
-            context=support_agent_context,
-            policy=policy,
-        )
-        show_tool_result(
-            "[4/4] load_skill_instructions_tool sobre 'northwind-dw-analytics'",
-            result_skill,
-        )
-
-        # =====================================================================
-        # 5. Probar load_skill_reference_tool
-        # =====================================================================
-        call_ref = ToolCall(
-            tool_name="load_skill_reference_tool",
-            arguments={
-                "skill_name": "northwind-dw-analytics",
-                "relative_path": "references/dw-star-schema.md",
-                "reason": "Necesito verificar las reglas dimensionales y el esquema estrella en PostgreSQL.",
-            },
-        )
-
-        result_ref = registry.run(
-            call_ref,
-            context=support_agent_context,
-            policy=policy,
-        )
-        show_tool_result(
-            "[4/4] load_skill_reference_tool sobre 'references/dw-star-schema.md'",
-            result_ref,
-        )
-
-        # =====================================================================
-        # 6. Pruebas de memoria persistente (save -> recall -> supersede -> cleanup)
-        # =====================================================================
-
-        # 6a. Rechazo por política (durable=False)
-        result_mem_rejected = registry.run(
+        blocked_dml = registry.run(
             ToolCall(
-                tool_name="save_memory_tool",
+                tool_name="execute_query_tool",
+                arguments={"query": "UPDATE sales SET salesamount = 0"},
+            ),
+            context=support_agent_context,
+            policy=policy,
+        )
+        assert not blocked_dml.ok and blocked_dml.metadata["error_type"] == "authorization_error"
+        show_tool_result("[P1a] Bloqueo DML en ToolPolicy", blocked_dml)
+
+        blocked_schema = registry.run(
+            ToolCall(
+                tool_name="execute_query_tool",
+                arguments={"query": "SELECT * FROM agent_memory.memory LIMIT 1"},
+            ),
+            context=support_agent_context,
+            policy=policy,
+        )
+        assert not blocked_schema.ok and blocked_schema.metadata["error_type"] == "authorization_error"
+        show_tool_result("[P1b] Bloqueo acceso a agent_memory desde SQL analítico", blocked_schema)
+
+        unsafe_context = support_agent_context.model_copy(
+            update={"db_user": settings.db_user, "db_has_write_permissions": True}
+        )
+        blocked_write_user = registry.run(
+            ToolCall(
+                tool_name="execute_query_tool",
+                arguments={"query": "SELECT COUNT(*) AS total FROM sales"},
+            ),
+            context=unsafe_context,
+            policy=policy,
+        )
+        assert not blocked_write_user.ok and blocked_write_user.metadata["error_type"] == "authorization_error"
+        show_tool_result("[P2] Bloqueo de usuario con permisos de escritura", blocked_write_user)
+
+        # =====================================================================
+        # 2. LOS 3 DISPARADORES HITL (TIEMPO PLAN, FILAS PLAN Y TIMEOUT REAL)
+        # =====================================================================
+        # Disparador 1: Tiempo estimado del plan > umbral
+        hitl_time, reason_time = policy.requires_query_hitl(
+            {"estimated_latency_ms": 3500.0, "plan_rows": 500}
+        )
+        assert hitl_time and "tiempo estimado" in reason_time
+
+        # Disparador 2: Filas estimadas del plan > umbral
+        hitl_rows, reason_rows = policy.requires_query_hitl(
+            {"estimated_latency_ms": 150.0, "plan_rows": 120000}
+        )
+        assert hitl_rows and "filas estimadas" in reason_rows
+
+        print(
+            f"\n>>> [HITL PLAN] Disparador tiempo: '{reason_time}' | "
+            f"Disparador filas: '{reason_rows}'"
+        )
+
+        # Disparador 3: Timeout real en PostgreSQL (1 ms fuerza QueryCanceled)
+        strict_timeout_ctx = support_agent_context.model_copy(update={"query_timeout_ms": 1})
+        timeout_res = registry.run(
+            ToolCall(
+                tool_name="execute_query_tool",
                 arguments={
-                    "kind": "user_preference",
-                    "key": "ephemeral_chart_filter",
-                    "value": {"year": 2020},
-                    "confirmed": True,
-                    "durable": False,
+                    "query": (
+                        "SELECT COUNT(*) AS total "
+                        "FROM sales s1 JOIN sales s2 ON s1.productid = s2.productid"
+                    )
+                },
+            ),
+            context=strict_timeout_ctx,
+            policy=policy,
+        )
+        assert (
+            not timeout_res.ok
+            and timeout_res.metadata.get("error_type") == "HitlTimeoutExceeded"
+            and timeout_res.metadata.get("hitl_required") is True
+        )
+        show_tool_result("[P3a] Disparador HITL por timeout real de ejecución", timeout_res)
+
+        # Consulta válida dentro de los umbrales
+        test_sql = (
+            "SELECT 'Grupo ' || (row_number() OVER () % 3) AS grupo, salesamount "
+            "FROM sales LIMIT 15"
+        )
+        explain_metrics = inspect_query_plan(
+            support_agent_context.db_pool,
+            test_sql,
+            cost_to_ms_factor=policy.cost_to_ms_factor,
+        )
+        needs_hitl, _ = policy.requires_query_hitl(explain_metrics)
+        assert not needs_hitl
+
+        valid_query = registry.run(
+            ToolCall(
+                tool_name="execute_query_tool",
+                arguments={"query": test_sql},
+            ),
+            context=support_agent_context,
+            policy=policy,
+        )
+        assert valid_query.ok
+        dataset_id = valid_query.metadata["dataset_id"]
+        show_tool_result("[P3b] execute_query_tool (SELECT autorizado)", valid_query)
+
+        # =====================================================================
+        # 3. RESUMEN Y ORDENAMIENTO EN MEMORIA (summarize_dataframe_tool)
+        # =====================================================================
+        summary_res = registry.run(
+            ToolCall(
+                tool_name="summarize_dataframe_tool",
+                arguments={
+                    "dataset_id": dataset_id,
+                    "describe_numeric": True,
+                    "sort_by": "salesamount",
+                    "ascending": False,
+                    "slice_start": 0,
+                    "slice_end": 5,
                 },
             ),
             context=support_agent_context,
             policy=policy,
         )
-        show_tool_result("[M1] save_memory_tool rechazado por política", result_mem_rejected)
+        assert summary_res.ok
+        show_tool_result("[P4] summarize_dataframe_tool", summary_res)
 
-        # 6b. Guardar memoria durable válida
-        result_mem_save = registry.run(
+        # =====================================================================
+        # 4. GENERACIÓN DE GRÁFICO PLOTLY (create_plotly_chart_tool)
+        # =====================================================================
+        chart_res = registry.run(
+            ToolCall(
+                tool_name="create_plotly_chart_tool",
+                arguments={
+                    "dataset_id": dataset_id,
+                    "chart_type": "column bar",
+                    "dimensions": ["grupo"],
+                    "metrics": ["salesamount"],
+                    "title": "Prueba de Ventas por Grupo",
+                    "x_label": "Grupo",
+                    "y_label": "Monto",
+                },
+            ),
+            context=support_agent_context,
+            policy=policy,
+        )
+        assert chart_res.ok
+        chart_path = Path(chart_res.metadata["file_path"])
+        assert chart_path.exists()
+        chart_path.unlink(missing_ok=True)
+        show_tool_result("[P5] create_plotly_chart_tool", chart_res)
+
+        # =====================================================================
+        # 5. AGENT SKILLS (load_skill_instructions_tool & load_skill_reference_tool)
+        # =====================================================================
+        available_skills = (
+            [
+                p.name
+                for p in SKILL_ROOT_PATH.iterdir()
+                if p.is_dir() and (p / "SKILL.md").exists()
+            ]
+            if SKILL_ROOT_PATH.exists()
+            else []
+        )
+
+        if available_skills:
+            target_skill = available_skills[0]
+            skill_res = registry.run(
+                ToolCall(
+                    tool_name="load_skill_instructions_tool",
+                    arguments={
+                        "skill_name": target_skill,
+                        "reason": "Cargar instrucciones de la skill para validar el flujo de prueba.",
+                    },
+                ),
+                context=support_agent_context,
+                policy=policy,
+            )
+            assert skill_res.ok
+            show_tool_result(f"[P6a] load_skill_instructions_tool ({target_skill})", skill_res)
+
+            refs_dir = SKILL_ROOT_PATH / target_skill / "references"
+            ref_files = list(refs_dir.glob("*.md")) if refs_dir.exists() else []
+            if ref_files:
+                rel_path = f"references/{ref_files[0].name}"
+                ref_res = registry.run(
+                    ToolCall(
+                        tool_name="load_skill_reference_tool",
+                        arguments={
+                            "skill_name": target_skill,
+                            "relative_path": rel_path,
+                            "reason": "Leer archivo de referencia de la skill durante la prueba.",
+                        },
+                    ),
+                    context=support_agent_context,
+                    policy=policy,
+                )
+                assert ref_res.ok
+                show_tool_result(f"[P6b] load_skill_reference_tool ({rel_path})", ref_res)
+        else:
+            missing_skill_res = registry.run(
+                ToolCall(
+                    tool_name="load_skill_instructions_tool",
+                    arguments={
+                        "skill_name": "skill-inexistente-test",
+                        "reason": "Verificar manejo controlado cuando una skill no existe.",
+                    },
+                ),
+                context=support_agent_context,
+                policy=policy,
+            )
+            assert not missing_skill_res.ok and missing_skill_res.metadata["error_type"] == "SkillNotFoundError"
+            show_tool_result("[P6] load_skill_instructions_tool (SkillNotFoundError controlado)", missing_skill_res)
+
+        # =====================================================================
+        # 6. MEMORIA PERSISTENTE (save, recall, supersede y aislamiento)
+        # =====================================================================
+        no_mem_ctx = support_agent_context.model_copy(
+            update={"memory_store": None, "write_db_pool": None}
+        )
+        blocked_mem = registry.run(
             ToolCall(
                 tool_name="save_memory_tool",
                 arguments={
                     "kind": "kpi_definition",
-                    "key": "ventas_netas",
-                    "value": {"formula": "SUM(salesamount)", "currency": "USD"},
-                    "source": "user_explicit",
-                    "confidence": 0.95,
-                    "priority": 8,
+                    "key": "test_hitl_kpi",
+                    "value": {"formula": "SUM(salesamount)"},
+                },
+            ),
+            context=no_mem_ctx,
+            policy=policy,
+        )
+        assert not blocked_mem.ok and blocked_mem.metadata["error_type"] == "authorization_error"
+        show_tool_result("[P7a] Bloqueo de memoria sin write_db_pool", blocked_mem)
+
+        save_res = registry.run(
+            ToolCall(
+                tool_name="save_memory_tool",
+                arguments={
+                    "kind": "kpi_definition",
+                    "key": "test_hitl_kpi",
+                    "value": {"formula": "SUM(salesamount)"},
                 },
             ),
             context=support_agent_context,
             policy=policy,
         )
-        show_tool_result("[M2] save_memory_tool válido", result_mem_save)
-        if not result_mem_save.ok:
-            raise RuntimeError(f"Fallo en save_memory_tool: {result_mem_save.content}")
+        assert save_res.ok
+        saved_memory_id = save_res.metadata["memory_id"]
+        show_tool_result("[P7b] save_memory_tool", save_res)
 
-        saved_memory_id = json.loads(result_mem_save.content)["memory"]["memory_id"]
+        dup_res = registry.run(
+            ToolCall(
+                tool_name="save_memory_tool",
+                arguments={
+                    "kind": "kpi_definition",
+                    "key": "test_hitl_kpi",
+                    "value": {"formula": "AVG(salesamount)"},
+                },
+            ),
+            context=support_agent_context,
+            policy=policy,
+        )
+        assert not dup_res.ok and dup_res.metadata["error_type"] == "DuplicateActiveMemoryKey"
+        show_tool_result("[P7c] Bloqueo de clave duplicada en save_memory_tool", dup_res)
 
-        # 6c. Recuperar memoria guardada
-        result_mem_recall = registry.run(
+        recall_res = registry.run(
             ToolCall(
                 tool_name="recall_memory_tool",
                 arguments={
-                    "query": "ventas_netas",
+                    "query": "test_hitl_kpi",
                     "kinds": ["kpi_definition"],
                     "limit": 5,
                 },
@@ -1991,76 +2173,38 @@ if __name__ == "__main__":
             context=support_agent_context,
             policy=policy,
         )
-        show_tool_result("[M3] recall_memory_tool", result_mem_recall)
+        assert recall_res.ok and recall_res.metadata["count"] >= 1
+        show_tool_result("[P7d] recall_memory_tool", recall_res)
 
-        # 6d. Reemplazar memoria existente con supersede_memory_tool
-        result_mem_supersede = registry.run(
+        supersede_res = registry.run(
             ToolCall(
                 tool_name="supersede_memory_tool",
                 arguments={
                     "old_memory_id": saved_memory_id,
                     "kind": "kpi_definition",
-                    "key": "ventas_netas",
-                    "value": {"formula": "SUM(salesamount - discountamount)", "currency": "USD"},
-                    "source": "user_correction",
-                    "confidence": 1.0,
-                    "priority": 9,
+                    "key": "test_hitl_kpi",
+                    "value": {"formula": "SUM(salesamount) - discount"},
                 },
             ),
             context=support_agent_context,
             policy=policy,
         )
-        show_tool_result("[M4] supersede_memory_tool", result_mem_supersede)
-        if not result_mem_supersede.ok:
-            raise RuntimeError(f"Fallo en supersede_memory_tool: {result_mem_supersede.content}")
+        assert supersede_res.ok
+        show_tool_result("[P7e] supersede_memory_tool", supersede_res)
 
-        new_memory_id = json.loads(result_mem_supersede.content)["memory"]["memory_id"]
-
-        # 6e. Verificar que recall_memory_tool devuelve solo la nueva versión activa
-        result_mem_recall_after = registry.run(
-            ToolCall(
-                tool_name="recall_memory_tool",
-                arguments={
-                    "query": "ventas_netas",
-                    "kinds": ["kpi_definition"],
-                    "limit": 5,
-                },
-            ),
-            context=support_agent_context,
-            policy=policy,
-        )
-        show_tool_result("[M5] recall_memory_tool tras supersede", result_mem_recall_after)
-
-        # 6f. Limpiar registros de prueba de la tabla agent_memory.memory
-        cleanup_scope = MemoryScope(
-            user_id=support_agent_context.user_id,
-            project_id=support_agent_context.project_id,
-            course_id=support_agent_context.course_id,
-            session_id=support_agent_context.session_id,
-        )
-        memory_store.delete(memory_id=new_memory_id, scope=cleanup_scope)
-        with db_pool.connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "DELETE FROM agent_memory.memory WHERE memory_id IN (%s, %s);",
-                    (saved_memory_id, new_memory_id),
-                )
-            conn.commit()
-        print("\n>>> [M6] Limpieza de registros de prueba completada.")
+        print("\n>>> TODAS LAS PRUEBAS PASARON EXITOSAMENTE.")
 
     finally:
-        db_pool.close()
+        try:
+            with rw_db_pool.connection() as conn:
+                with conn.transaction():
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "DELETE FROM agent_memory.memory WHERE user_id = %s AND key = %s;",
+                            ("support-agent-demo", "test_hitl_kpi"),
+                        )
+        except Exception:
+            pass
 
-    print("\n>>> [DEBUG] SaveMemoryArgs JSON Schema:")
-    print(json.dumps(SaveMemoryArgs.model_json_schema(), indent=2, ensure_ascii=False))
-
-    declarations = registry.function_declarations(
-        context=support_agent_context,
-        policy=policy,
-    )
-    mem_decls = [
-        d for d in declarations
-        if isinstance(d, dict) and d.get("name") in {"save_memory_tool", "supersede_memory_tool", "recall_memory_tool"}
-    ]
-    print("\n>>> [DEBUG] Function declarations registradas para memoria:")
-    print(json.dumps(mem_decls, indent=2, ensure_ascii=False, default=str))
+        ro_db_pool.close()
+        rw_db_pool.close()

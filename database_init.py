@@ -53,8 +53,85 @@ def _run_sql_file(cursor, path: Path, label: str) -> None:
         cursor.execute(sql_content)
 
 
+def _ensure_readonly_user(cursor, ro_user: str, ro_password: str) -> None:
+    """Crea o actualiza el rol de solo lectura para las consultas analíticas del agente."""
+    cursor.execute("SELECT current_database();")
+    db_name = cursor.fetchone()[0]
+
+    cursor.execute(
+        "SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = %s;",
+        (ro_user,),
+    )
+    exists = cursor.fetchone() is not None
+
+    if not exists:
+        logger.info(f"Creando usuario de solo lectura '{ro_user}'...")
+        cursor.execute(
+            sql.SQL("CREATE ROLE {} LOGIN PASSWORD {};").format(
+                sql.Identifier(ro_user),
+                sql.Literal(ro_password),
+            )
+        )
+    else:
+        logger.info(f"El usuario '{ro_user}' ya existe. Actualizando permisos y configuración...")
+        cursor.execute(
+            sql.SQL("ALTER ROLE {} WITH LOGIN PASSWORD {};").format(
+                sql.Identifier(ro_user),
+                sql.Literal(ro_password),
+            )
+        )
+
+    # Forzar modo solo lectura y search_path por defecto en cada conexión del rol
+    cursor.execute(
+        sql.SQL("ALTER ROLE {} SET default_transaction_read_only = on;").format(
+            sql.Identifier(ro_user)
+        )
+    )
+    cursor.execute(
+        sql.SQL("ALTER ROLE {} SET search_path TO {}, public;").format(
+            sql.Identifier(ro_user),
+            sql.Identifier(DW_SCHEMA),
+        )
+    )
+    cursor.execute(
+        sql.SQL("GRANT CONNECT ON DATABASE {} TO {};").format(
+            sql.Identifier(db_name),
+            sql.Identifier(ro_user),
+        )
+    )
+
+    for schema_name in (DW_SCHEMA, "public"):
+        cursor.execute(
+            sql.SQL("GRANT USAGE ON SCHEMA {} TO {};").format(
+                sql.Identifier(schema_name),
+                sql.Identifier(ro_user),
+            )
+        )
+        cursor.execute(
+            sql.SQL("GRANT SELECT ON ALL TABLES IN SCHEMA {} TO {};").format(
+                sql.Identifier(schema_name),
+                sql.Identifier(ro_user),
+            )
+        )
+        cursor.execute(
+            sql.SQL(
+                "ALTER DEFAULT PRIVILEGES IN SCHEMA {} GRANT SELECT ON TABLES TO {};"
+            ).format(
+                sql.Identifier(schema_name),
+                sql.Identifier(ro_user),
+            )
+        )
+
+
 def init_database() -> None:
     conn = None
+    ro_user = getattr(settings, "db_ro_user", "northwind_readonly")
+    ro_password = (
+        settings.get_db_ro_password()
+        if hasattr(settings, "get_db_ro_password")
+        else getattr(settings, "db_ro_password", "northwind_ro_pass")
+    )
+
     try:
         conn = psycopg2.connect(
             host=settings.db_host,
@@ -87,8 +164,11 @@ def init_database() -> None:
             else:
                 _run_sql_file(cursor, DW_SEED_SQL_PATH, "seed del DW")
 
+            # 4. Usuario de solo lectura para consultas analíticas (después de crear las tablas)
+            _ensure_readonly_user(cursor, ro_user=ro_user, ro_password=ro_password)
+
         conn.commit()
-        
+
         with conn.cursor() as verify_cur:
             verify_cur.execute("SELECT COUNT(*) FROM northwind.sales;")
             sales_count = verify_cur.fetchone()[0]
@@ -96,10 +176,17 @@ def init_database() -> None:
             verify_cur.execute("SELECT COUNT(*) FROM agent_memory.memory;")
             memory_count = verify_cur.fetchone()[0]
 
+            verify_cur.execute(
+                "SELECT rolconfig FROM pg_catalog.pg_roles WHERE rolname = %s;",
+                (ro_user,),
+            )
+            ro_row = verify_cur.fetchone()
+            ro_config = ro_row[0] if ro_row and ro_row[0] else []
+
         summary_msg = (
             f"OK | Inicialización completa: schema 'northwind' listo "
-            f"({sales_count} filas en sales) y 'agent_memory.memory' listo "
-            f"({memory_count} registros)."
+            f"({sales_count} filas en sales), 'agent_memory.memory' listo "
+            f"({memory_count} registros) y rol '{ro_user}' configurado ({ro_config})."
         )
         logger.info(summary_msg)
         print(summary_msg, flush=True)
@@ -112,6 +199,7 @@ def init_database() -> None:
     finally:
         if conn is not None:
             conn.close()
+
 
 if __name__ == "__main__":
     init_database()
