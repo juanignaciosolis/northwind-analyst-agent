@@ -12,7 +12,6 @@ import uuid
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
-from psycopg.errors import QueryCanceled
 from psycopg_pool import ConnectionPool
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from typing_extensions import Self
@@ -93,6 +92,10 @@ DANGEROUS_SQL_PATTERNS = [
         re.IGNORECASE,
     ),
 ]
+
+
+class HitlRequiredError(RuntimeError):
+    """Excepción lanzada cuando una consulta supera los umbrales HITL configurados."""
 
 
 def validate_readonly_select_sql(query: str) -> str | None:
@@ -201,7 +204,6 @@ class ExecutionContext(BaseModel):
     db_pool: ConnectionPool | None = Field(default=None, exclude=True)
     db_user: str = ""
     db_has_write_permissions: bool = True  # Fail-closed: asume escritura si no se verificó
-    query_timeout_ms: int = 3000  # Límite de tiempo real antes de disparar HITL
 
     # Pool separado con escritura exclusivo para agent_memory
     write_db_pool: ConnectionPool | None = Field(default=None, exclude=True)
@@ -344,16 +346,14 @@ class ToolPolicy:
         expected_ro_user: str | None = None,
         hitl_max_estimated_latency_ms: float = 2000.0,
         hitl_max_estimated_rows: int = 50000,
+        hitl_max_execution_timeout_s: float = 5.0,
         cost_to_ms_factor: float = 0.2,
-        default_statement_timeout_ms: int = 3000,
-        approved_statement_timeout_ms: int = 30000,
     ):
         self.expected_ro_user = expected_ro_user
         self.hitl_max_estimated_latency_ms = hitl_max_estimated_latency_ms
         self.hitl_max_estimated_rows = hitl_max_estimated_rows
+        self.hitl_max_execution_timeout_s = hitl_max_execution_timeout_s
         self.cost_to_ms_factor = cost_to_ms_factor
-        self.default_statement_timeout_ms = default_statement_timeout_ms
-        self.approved_statement_timeout_ms = approved_statement_timeout_ms
 
     def allowed_tools(
         self,
@@ -403,7 +403,6 @@ class ToolPolicy:
             return f"La Tool '{tool.name}' no está habilitada para el rol '{context.role}'."
 
         if tool.name == "execute_query_tool":
-            # 1. Verificar que exista pool analítico y que la sesión no tenga permisos de escritura
             if context.db_pool is None:
                 return "Política DB: no hay `db_pool` configurado en el contexto."
 
@@ -419,7 +418,6 @@ class ToolPolicy:
                     f"se exige '{self.expected_ro_user}'."
                 )
 
-            # 2. Verificar que la sentencia sea estrictamente SELECT ... FROM
             sql_error = validate_readonly_select_sql(args.get("query", ""))
             if sql_error:
                 return sql_error
@@ -467,7 +465,7 @@ class ToolPolicy:
 
 
 class ToolRegistry:
-    """Registry con availability, validation, authorization, timeout y retry."""
+    """Registry con availability, validation, authorization, HITL, timeout y retry."""
 
     DEFAULT_ALLOWED_KINDS: set[ToolKind] = {"read", "compute", "local_write"}
 
@@ -588,7 +586,7 @@ class ToolRegistry:
                 },
             )
 
-        # 4. Authorization: ¿esta llamada concreta está permitida?
+        # 4. Authorization + verificación HITL de policy
         if context is not None and policy is not None:
             denial = policy.authorize(context, tool, args)
             if denial:
@@ -601,16 +599,30 @@ class ToolRegistry:
                     },
                 )
 
-        # 5. Execution. Garantizar que el hilo espere al menos el statement_timeout de PostgreSQL
-        effective_timeout_s = tool.timeout_s
-        if (
-            tool.name == "execute_query_tool"
-            and context is not None
-            and getattr(context, "query_timeout_ms", None)
-        ):
-            effective_timeout_s = max(
-                tool.timeout_s, (context.query_timeout_ms / 1000.0) + 2.0
-            )
+            if tool.name == "execute_query_tool":
+                try:
+                    metrics = inspect_query_plan(
+                        context.db_pool,
+                        args["query"],
+                        cost_to_ms_factor=policy.cost_to_ms_factor,
+                    )
+                except Exception as exc:
+                    return ToolResult(
+                        ok=False,
+                        content=f"Error al analizar el plan de consulta: {exc}",
+                        metadata={"error_type": type(exc).__name__, "tool": tool.name},
+                    )
+
+                needs_hitl, reason = policy.requires_query_hitl(metrics)
+                if needs_hitl:
+                    raise HitlRequiredError(f"HITL requerido (plan): {reason}")
+
+        # 5. Execution. Solo `RetryableToolError` habilita un nuevo intento.
+        effective_timeout_s = (
+            policy.hitl_max_execution_timeout_s
+            if (policy is not None and tool.name == "execute_query_tool")
+            else tool.timeout_s
+        )
 
         last_retryable_error: RetryableToolError | None = None
 
@@ -654,8 +666,13 @@ class ToolRegistry:
                 }
                 return result
 
-            except FuturesTimeout:
+            except FuturesTimeout as exc:
                 future.cancel()
+                if policy is not None and tool.name == "execute_query_tool":
+                    raise HitlRequiredError(
+                        f"HITL requerido (timeout): la ejecución superó el límite "
+                        f"de {effective_timeout_s} s."
+                    ) from exc
                 return ToolResult(
                     ok=False,
                     content=f"Timeout ejecutando {tool.name}",
@@ -802,14 +819,12 @@ def execute_query_tool(
 
     params = QuerySchema.model_validate(args)
     query = params.query
-    timeout_ms = int(getattr(context, "query_timeout_ms", 3000))
 
     try:
         with context.db_pool.connection() as conn:
             with conn.transaction():
                 with conn.cursor() as cur:
                     cur.execute("SET TRANSACTION READ ONLY;")
-                    cur.execute(f"SET LOCAL statement_timeout = {timeout_ms};")
                     cur.execute(query)
                     filas = cur.fetchall()
                     columnas = [desc[0] for desc in cur.description]
@@ -850,26 +865,8 @@ def execute_query_tool(
                 "dataset_id": dataset_id,
                 "total_rows_fetched": total_rows,
                 "columns": columnas,
-                "timeout_ms": timeout_ms,
                 "name": "execute_query_tool",
                 "status": payload["status"],
-            },
-        )
-
-    except QueryCanceled:
-        return ToolResult(
-            ok=False,
-            content=(
-                f"HITL requerido: la consulta superó el límite de tiempo de ejecución "
-                f"({timeout_ms} ms) y fue cancelada por PostgreSQL. "
-                "Solicita aprobación humana para reejecutarla con un timeout extendido."
-            ),
-            metadata={
-                "error_type": "HitlTimeoutExceeded",
-                "hitl_required": True,
-                "hitl_trigger": "execution_timeout",
-                "timeout_ms": timeout_ms,
-                "name": "execute_query_tool",
             },
         )
 
@@ -1745,13 +1742,14 @@ if __name__ == "__main__":
         print(f"Metadata: {result.metadata}")
 
     registry = ToolRegistry()
+
+    # Umbrales configurables como parámetros de ToolPolicy
     policy = ToolPolicy(
         expected_ro_user=settings.db_ro_user,
         hitl_max_estimated_latency_ms=2000.0,
         hitl_max_estimated_rows=50000,
+        hitl_max_execution_timeout_s=5.0,
         cost_to_ms_factor=0.2,
-        default_statement_timeout_ms=3000,
-        approved_statement_timeout_ms=30000,
     )
     northwind_dw_analytics = SkillLoader(SKILL_ROOT_PATH)
 
@@ -1775,7 +1773,6 @@ if __name__ == "__main__":
             db_pool=ro_db_pool,
             db_user=ro_perms["db_user"],
             db_has_write_permissions=ro_perms["db_has_write_permissions"],
-            query_timeout_ms=policy.default_statement_timeout_ms,
             write_db_pool=rw_db_pool,
             memory_store=memory_store,
         )
@@ -1935,60 +1932,69 @@ if __name__ == "__main__":
         show_tool_result("[P2] Bloqueo de usuario con permisos de escritura", blocked_write_user)
 
         # =====================================================================
-        # 2. LOS 3 DISPARADORES HITL (TIEMPO PLAN, FILAS PLAN Y TIMEOUT REAL)
+        # 2. VALIDACIÓN DE UMBRALES HITL EN ToolRegistry.run (RAISE EN CONSOLA)
         # =====================================================================
-        # Disparador 1: Tiempo estimado del plan > umbral
-        hitl_time, reason_time = policy.requires_query_hitl(
-            {"estimated_latency_ms": 3500.0, "plan_rows": 500}
-        )
-        assert hitl_time and "tiempo estimado" in reason_time
-
-        # Disparador 2: Filas estimadas del plan > umbral
-        hitl_rows, reason_rows = policy.requires_query_hitl(
-            {"estimated_latency_ms": 150.0, "plan_rows": 120000}
-        )
-        assert hitl_rows and "filas estimadas" in reason_rows
-
-        print(
-            f"\n>>> [HITL PLAN] Disparador tiempo: '{reason_time}' | "
-            f"Disparador filas: '{reason_rows}'"
+        heavy_sql = (
+            "SELECT COUNT(*) AS total "
+            "FROM sales CROSS JOIN generate_series(1, 2000000)"
         )
 
-        # Disparador 3: Timeout real en PostgreSQL (1 ms fuerza QueryCanceled)
-        strict_timeout_ctx = support_agent_context.model_copy(update={"query_timeout_ms": 1})
-        timeout_res = registry.run(
-            ToolCall(
-                tool_name="execute_query_tool",
-                arguments={
-                    "query": (
-                        "SELECT COUNT(*) AS total "
-                        "FROM sales s1 JOIN sales s2 ON s1.productid = s2.productid"
-                    )
-                },
-            ),
-            context=strict_timeout_ctx,
-            policy=policy,
+        # 2a. Plan supera umbral de tiempo estimado
+        strict_time_policy = ToolPolicy(
+            expected_ro_user=settings.db_ro_user,
+            hitl_max_estimated_latency_ms=1.0,
+            hitl_max_estimated_rows=10_000_000,
+            hitl_max_execution_timeout_s=5.0,
         )
-        assert (
-            not timeout_res.ok
-            and timeout_res.metadata.get("error_type") == "HitlTimeoutExceeded"
-            and timeout_res.metadata.get("hitl_required") is True
-        )
-        show_tool_result("[P3a] Disparador HITL por timeout real de ejecución", timeout_res)
+        try:
+            registry.run(
+                ToolCall(tool_name="execute_query_tool", arguments={"query": heavy_sql}),
+                context=support_agent_context,
+                policy=strict_time_policy,
+            )
+            raise AssertionError("Se esperaba HitlRequiredError por tiempo estimado del plan")
+        except HitlRequiredError as exc:
+            print(f"\n>>> [P3a] Raise HITL por tiempo estimado del plan -> {exc}")
 
-        # Consulta válida dentro de los umbrales
+        # 2b. Plan supera umbral de filas estimadas
+        strict_rows_policy = ToolPolicy(
+            expected_ro_user=settings.db_ro_user,
+            hitl_max_estimated_latency_ms=60_000.0,
+            hitl_max_estimated_rows=100,
+            hitl_max_execution_timeout_s=5.0,
+        )
+        try:
+            registry.run(
+                ToolCall(tool_name="execute_query_tool", arguments={"query": heavy_sql}),
+                context=support_agent_context,
+                policy=strict_rows_policy,
+            )
+            raise AssertionError("Se esperaba HitlRequiredError por filas estimadas del plan")
+        except HitlRequiredError as exc:
+            print(f"\n>>> [P3b] Raise HITL por filas estimadas del plan -> {exc}")
+
+        # 2c. Ejecución real supera hitl_max_execution_timeout_s (0.001 s)
+        strict_exec_timeout_policy = ToolPolicy(
+            expected_ro_user=settings.db_ro_user,
+            hitl_max_estimated_latency_ms=60_000.0,
+            hitl_max_estimated_rows=10_000_000,
+            hitl_max_execution_timeout_s=0.001,
+        )
+        try:
+            registry.run(
+                ToolCall(tool_name="execute_query_tool", arguments={"query": heavy_sql}),
+                context=support_agent_context,
+                policy=strict_exec_timeout_policy,
+            )
+            raise AssertionError("Se esperaba HitlRequiredError por timeout de ejecución")
+        except HitlRequiredError as exc:
+            print(f"\n>>> [P3c] Raise HITL por timeout de ejecución -> {exc}")
+
+        # 2d. Consulta normal dentro de los umbrales -> ejecuta sin error
         test_sql = (
             "SELECT 'Grupo ' || (row_number() OVER () % 3) AS grupo, salesamount "
             "FROM sales LIMIT 15"
         )
-        explain_metrics = inspect_query_plan(
-            support_agent_context.db_pool,
-            test_sql,
-            cost_to_ms_factor=policy.cost_to_ms_factor,
-        )
-        needs_hitl, _ = policy.requires_query_hitl(explain_metrics)
-        assert not needs_hitl
-
         valid_query = registry.run(
             ToolCall(
                 tool_name="execute_query_tool",
@@ -1999,7 +2005,7 @@ if __name__ == "__main__":
         )
         assert valid_query.ok
         dataset_id = valid_query.metadata["dataset_id"]
-        show_tool_result("[P3b] execute_query_tool (SELECT autorizado)", valid_query)
+        show_tool_result("[P3d] execute_query_tool (SELECT normal dentro de umbrales)", valid_query)
 
         # =====================================================================
         # 3. RESUMEN Y ORDENAMIENTO EN MEMORIA (summarize_dataframe_tool)

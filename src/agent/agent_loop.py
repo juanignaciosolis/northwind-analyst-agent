@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import time
 import json
 from typing import Any, Literal, Callable
@@ -13,7 +14,7 @@ console = Console()
 
 from pydantic import BaseModel, Field
 
-from src.agent.tools.tools import ToolResult
+from src.agent.tools.tools import ToolResult, HitlRequiredError
 from src.agent.tools.tools import ToolCall, Tool, ExecutionContext, ToolRegistry, ToolPolicy
 from src.agent.tools.tools import execute_query_tool, summarize_dataframe_tool, create_plotly_chart_tool
 from src.agent.tools.tools import load_skill_instructions_tool, load_skill_reference_tool
@@ -40,6 +41,7 @@ class AgentDecision(BaseModel):
     final_answer: str | None = None
     model_content: Any = None
 
+
 SENSITIVE_MARKERS = {
     "api_key",
     "apikey",
@@ -53,6 +55,7 @@ SENSITIVE_MARKERS = {
     "user"
 }
 
+
 def decide_next(
     client: LLMProvider,
     system_prompt: str | None,
@@ -61,15 +64,14 @@ def decide_next(
     observations: list[ToolResult] | None = None,
     history: list[dict[str, str]] | None = None,
 ) -> AgentDecision:
-    
+
     call = client.generate(
-        prompt=user_message, 
+        prompt=user_message,
         system=system_prompt,
-        available_tools=available_tools, 
+        available_tools=available_tools,
         tool_results=observations,
         history=history
     )
-    # Si call ya es el GenerationResult o un wrapper con .result:
     response = getattr(call, "result", call)
 
     if response.tool_name in {"save_memory_tool", "supersede_memory_tool", "recall_memory_tool"}:
@@ -79,30 +81,19 @@ def decide_next(
             "tool_arguments=", repr(response.tool_arguments),
         )
 
-    # Es tool solo si el modelo efectivamente devolvió el nombre de una herramienta
     is_tool_call = bool(response.tool_name)
 
     return AgentDecision(
         action="tool" if is_tool_call else "final",
         tool_name=response.tool_name,
-        arguments=response.tool_arguments or {},  # Evita enviar None si Pydantic exige dict
+        arguments=response.tool_arguments or {},
         model_content=getattr(response, "model_content", None),
         final_answer=response.final_text,
     )
 
+
 def sanitize_for_trace(value):
-    """Enmascara secretos simples antes de persistir datos en una traza.
-
-    Args:
-        value: Valor arbitrario; puede contener dicts o listas anidadas.
-
-    Returns:
-        Copia saneada en la que claves sensibles se reemplazan por
-        `***REDACTED***`.
-
-    Se aplica solo a observabilidad. El valor original sigue disponible para el
-    runtime mientras dure la ejecución.
-    """
+    """Enmascara secretos simples antes de persistir datos en una traza."""
     if isinstance(value, dict):
         cleaned = {}
         for key, item in value.items():
@@ -115,6 +106,28 @@ def sanitize_for_trace(value):
     if isinstance(value, list):
         return [sanitize_for_trace(item) for item in value]
     return value
+
+
+def prompt_hitl_approval(reason: str, query: str) -> bool:
+    """Interrumpe en consola y solicita aprobación humana ante un disparador HITL."""
+    console.print()
+    console.print(
+        Panel(
+            f"[bold yellow]{reason}[/bold yellow]\n\n"
+            f"[bold]Consulta SQL propuesta:[/bold]\n[cyan]{query}[/cyan]",
+            title="[bold red]Aprobación Humana Requerida (HITL)[/bold red]",
+            border_style="yellow",
+        )
+    )
+    try:
+        answer = console.input(
+            "[bold yellow]¿Autorizás ejecutar esta consulta de todos modos? [s/N]: [/bold yellow]"
+        ).strip().lower()
+    except (KeyboardInterrupt, EOFError):
+        console.print("\n[dim]Aprobación cancelada.[/dim]")
+        return False
+
+    return answer in {"s", "si", "sí", "y", "yes"}
 
 
 @contextmanager
@@ -173,6 +186,8 @@ def agent_session(
             ro_db_pool.close()
         if rw_db_pool is not None:
             rw_db_pool.close()
+
+
 def run_basic_agent(
     client: LLMProvider,
     system_prompt: str | None,
@@ -190,8 +205,10 @@ def run_basic_agent(
     keep_last_messages: int = 10,
     total_budget_tokens: int = 16000,
     reserve_output_tokens: int = 1500,
+    hitl_approval_fn: Callable[[str, str], bool] = prompt_hitl_approval,
+    hitl_approved_timeout_s: float = 30.0,
 ) -> dict[str, Any]:
-    """Ejecuta Decide -> Act -> Observe con presupuestación previa y sin mutar `Conversation`."""
+    """Ejecuta Decide -> Act -> Observe con presupuestación previa y corte HITL en pantalla."""
     observations: list[ToolResult] = []
     trace: list[dict[str, Any]] = []
     started = time.perf_counter()
@@ -282,15 +299,89 @@ def run_basic_agent(
             tool_name=decision.tool_name,
             arguments=decision.arguments,
         )
-        result = registry.run(
-            ToolCall(
-                tool_name=decision.tool_name,
-                arguments=decision.arguments,
-            ),
-            allowed_kinds=allowed_kinds,
-            context=context,
-            policy=policy,
+
+        call = ToolCall(
+            tool_name=decision.tool_name,
+            arguments=decision.arguments,
         )
+
+        try:
+            result = registry.run(
+                call,
+                allowed_kinds=allowed_kinds,
+                context=context,
+                policy=policy,
+            )
+        except HitlRequiredError as hitl_exc:
+            log_agent_event(
+                "warn",
+                message=f"HITL disparado en '{decision.tool_name}': {hitl_exc}",
+            )
+            trace.append({
+                "run_id": run_id,
+                "step": step,
+                "event": "hitl_triggered",
+                "tool": decision.tool_name,
+                "reason": str(hitl_exc),
+            })
+
+            # Pausar cronómetro mientras el usuario decide en pantalla
+            pause_started = time.perf_counter()
+            approved = hitl_approval_fn(
+                str(hitl_exc),
+                str(decision.arguments.get("query", "")),
+            )
+            started += time.perf_counter() - pause_started
+
+            if approved and policy is not None:
+                console.print("[green]Ejecución aprobada por el usuario.[/green]")
+                trace.append({
+                    "run_id": run_id,
+                    "step": step,
+                    "event": "hitl_approved",
+                    "tool": decision.tool_name,
+                })
+
+                # Mantener reglas de seguridad (read-only), elevando solo los umbrales HITL
+                approved_policy = copy.copy(policy)
+                approved_policy.hitl_max_estimated_latency_ms = float("inf")
+                approved_policy.hitl_max_estimated_rows = 10**9
+                approved_policy.hitl_max_execution_timeout_s = max(
+                    policy.hitl_max_execution_timeout_s,
+                    hitl_approved_timeout_s,
+                )
+
+                try:
+                    result = registry.run(
+                        call,
+                        allowed_kinds=allowed_kinds,
+                        context=context,
+                        policy=approved_policy,
+                    )
+                except HitlRequiredError as second_exc:
+                    result = ToolResult(
+                        ok=False,
+                        content=(
+                            f"La consulta excedió incluso el tiempo extendido tras aprobación HITL: {second_exc}"
+                        ),
+                        metadata={"error_type": "HitlApprovedTimeoutExceeded"},
+                    )
+            else:
+                console.print("[yellow]Ejecución rechazada por el usuario.[/yellow]")
+                trace.append({
+                    "run_id": run_id,
+                    "step": step,
+                    "event": "hitl_rejected",
+                    "tool": decision.tool_name,
+                })
+                result = ToolResult(
+                    ok=False,
+                    content=(
+                        f"Ejecución rechazada por el usuario en revisión humana (HITL): {hitl_exc}. "
+                        "Informa al usuario o reformula la consulta con filtros más acotados (por ejemplo, LIMIT o rango de fechas)."
+                    ),
+                    metadata={"error_type": "HitlRejectedByUser"},
+                )
 
         if result.metadata is None:
             result.metadata = {}
@@ -322,6 +413,7 @@ def run_basic_agent(
         "observations": observations,
         "stop_reason": "max_steps",
     }
+
 
 if __name__ == "__main__":
 
@@ -398,7 +490,15 @@ if __name__ == "__main__":
     client = build_provider(settings)
 
     registry = ToolRegistry()
-    policy = ToolPolicy()
+
+    # Política de seguridad + umbrales HITL configurables
+    policy = ToolPolicy(
+        expected_ro_user=settings.db_ro_user,
+        hitl_max_estimated_latency_ms=2000.0,
+        hitl_max_estimated_rows=10,
+        hitl_max_execution_timeout_s=5.0,
+        cost_to_ms_factor=0.2,
+    )
 
     registry.register(
         Tool(
