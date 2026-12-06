@@ -97,26 +97,32 @@ DANGEROUS_SQL_PATTERNS = [
 class HitlRequiredError(RuntimeError):
     """Excepción lanzada cuando una consulta supera los umbrales HITL configurados."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str | None = None,
+        evidence: list[str] | None = None,
+        risk_level: Literal["low", "medium", "high"] = "medium",
+    ):
+        super().__init__(message)
+        self.reason = reason or message
+        self.evidence = evidence or []
+        self.risk_level = risk_level
+
 
 def validate_readonly_select_sql(query: str) -> str | None:
-    """Valida que la consulta sea una única sentencia SELECT ... FROM de solo lectura.
-
-    Returns:
-        `None` si cumple la política; mensaje descriptivo del rechazo en caso contrario.
-    """
+    """Valida que la consulta sea una única sentencia SELECT ... FROM de solo lectura."""
     if not query or not query.strip():
         return "Política SQL: la consulta está vacía."
 
-    # 1. Eliminar comentarios de bloque y de línea para evitar evasiones
     cleaned = re.sub(r"/\*.*?\*/", " ", query, flags=re.DOTALL)
     cleaned = re.sub(r"--[^\r\n]*", " ", cleaned).strip()
 
-    # 2. Rechazar múltiples sentencias separadas por ';'
     without_trailing_semi = cleaned.rstrip(";").strip()
     if ";" in without_trailing_semi:
         return "Política SQL: no se permiten múltiples sentencias separadas por ';'."
 
-    # 3. Neutralizar literales e identificadores entrecomillados (evita falsos positivos)
     sanitized = re.sub(r"'(?:''|[^'])*'", "''", without_trailing_semi)
     sanitized = re.sub(r'"(?:""|[^"])*"', '""', sanitized)
 
@@ -124,7 +130,6 @@ def validate_readonly_select_sql(query: str) -> str | None:
     if not tokens:
         return "Política SQL: la consulta no contiene instrucciones válidas."
 
-    # 4. Exigir inicio con SELECT o CTE (WITH ... SELECT) y presencia explícita de SELECT y FROM
     if tokens[0] not in {"SELECT", "WITH"}:
         return (
             f"Política SQL: solo se permiten sentencias SELECT ... FROM "
@@ -135,7 +140,6 @@ def validate_readonly_select_sql(query: str) -> str | None:
     if "SELECT" not in token_set or "FROM" not in token_set:
         return "Política SQL: toda consulta debe contener explícitamente SELECT y FROM."
 
-    # 5. Bloquear comandos de escritura, DDL, sesión o transacción
     forbidden_found = sorted(token_set & FORBIDDEN_SQL_KEYWORDS)
     if forbidden_found:
         return (
@@ -143,7 +147,6 @@ def validate_readonly_select_sql(query: str) -> str | None:
             f"{', '.join(forbidden_found)}."
         )
 
-    # 6. Bloquear cláusulas de bloqueo de filas, funciones peligrosas y acceso a agent_memory
     for pattern in DANGEROUS_SQL_PATTERNS:
         if pattern.search(sanitized):
             return "Política SQL: la consulta usa cláusulas, funciones o esquemas no permitidos."
@@ -216,6 +219,8 @@ class ExecutionContext(BaseModel):
     )
 
     conversation: Conversation | None = Field(default=None, exclude=True)
+    checkpoint_store: Any = Field(default=None, exclude=True)
+    pending_hitl_run: Any = Field(default=None, exclude=True)
 
     memory_store: PostgresMemoryStore | None = Field(default=None, exclude=True)
     project_id: str = ""
@@ -615,7 +620,23 @@ class ToolRegistry:
 
                 needs_hitl, reason = policy.requires_query_hitl(metrics)
                 if needs_hitl:
-                    raise HitlRequiredError(f"HITL requerido (plan): {reason}")
+                    evidence = [
+                        f"node_types={metrics.get('node_types', [])}",
+                        f"total_cost={metrics.get('total_cost', 0.0)}",
+                        f"plan_rows={metrics.get('plan_rows', 0)}",
+                        f"estimated_latency_ms={metrics.get('estimated_latency_ms', 0.0)} ms",
+                    ]
+                    risk: Literal["low", "medium", "high"] = (
+                        "high"
+                        if metrics.get("plan_rows", 0) > policy.hitl_max_estimated_rows * 2
+                        else "medium"
+                    )
+                    raise HitlRequiredError(
+                        f"HITL requerido (plan): {reason}",
+                        reason=reason,
+                        evidence=evidence,
+                        risk_level=risk,
+                    )
 
         # 5. Execution. Solo `RetryableToolError` habilita un nuevo intento.
         effective_timeout_s = (
@@ -671,7 +692,10 @@ class ToolRegistry:
                 if policy is not None and tool.name == "execute_query_tool":
                     raise HitlRequiredError(
                         f"HITL requerido (timeout): la ejecución superó el límite "
-                        f"de {effective_timeout_s} s."
+                        f"de {effective_timeout_s} s.",
+                        reason=f"Timeout de ejecución ({effective_timeout_s} s) excedido",
+                        evidence=[f"timeout_limit_s={effective_timeout_s}"],
+                        risk_level="high",
                     ) from exc
                 return ToolResult(
                     ok=False,
@@ -955,7 +979,7 @@ def summarize_dataframe_tool(
 
 
 def create_plotly_chart_tool(
-    args: CreateChartSchema, context: ExecutionContext | None = None
+    args: CreateChartSchema | dict[str, Any], context: ExecutionContext | None = None
 ) -> ToolResult:
     args = CreateChartSchema.model_validate(args)
 
@@ -1742,8 +1766,6 @@ if __name__ == "__main__":
         print(f"Metadata: {result.metadata}")
 
     registry = ToolRegistry()
-
-    # Umbrales configurables como parámetros de ToolPolicy
     policy = ToolPolicy(
         expected_ro_user=settings.db_ro_user,
         hitl_max_estimated_latency_ms=2000.0,
@@ -1767,8 +1789,8 @@ if __name__ == "__main__":
             project_id="northwind",
             allow_drafts=True,
             allow_external_writes=False,
-            run_id="c9-support-agent-demo",
-            session_id="sess-support-agent-demo",
+            run_id="c11-tools-verification",
+            session_id="sess-tools-verification",
             skill_loaders=[northwind_dw_analytics],
             db_pool=ro_db_pool,
             db_user=ro_perms["db_user"],
@@ -1932,17 +1954,18 @@ if __name__ == "__main__":
         show_tool_result("[P2] Bloqueo de usuario con permisos de escritura", blocked_write_user)
 
         # =====================================================================
-        # 2. VALIDACIÓN DE UMBRALES HITL EN ToolRegistry.run (RAISE EN CONSOLA)
+        # 2. LOS 3 DISPARADORES HITL + execute_query_tool
         # =====================================================================
         heavy_sql = (
             "SELECT COUNT(*) AS total "
             "FROM sales CROSS JOIN generate_series(1, 2000000)"
         )
+        rows_sql = "SELECT * FROM sales"
 
         # 2a. Plan supera umbral de tiempo estimado
         strict_time_policy = ToolPolicy(
             expected_ro_user=settings.db_ro_user,
-            hitl_max_estimated_latency_ms=1.0,
+            hitl_max_estimated_latency_ms=1000.0,
             hitl_max_estimated_rows=10_000_000,
             hitl_max_execution_timeout_s=5.0,
         )
@@ -1954,7 +1977,8 @@ if __name__ == "__main__":
             )
             raise AssertionError("Se esperaba HitlRequiredError por tiempo estimado del plan")
         except HitlRequiredError as exc:
-            print(f"\n>>> [P3a] Raise HITL por tiempo estimado del plan -> {exc}")
+            assert "tiempo estimado" in exc.reason
+            print(f"\n>>> [P3a] HitlRequiredError (tiempo plan) -> {exc}")
 
         # 2b. Plan supera umbral de filas estimadas
         strict_rows_policy = ToolPolicy(
@@ -1965,18 +1989,19 @@ if __name__ == "__main__":
         )
         try:
             registry.run(
-                ToolCall(tool_name="execute_query_tool", arguments={"query": heavy_sql}),
+                ToolCall(tool_name="execute_query_tool", arguments={"query": rows_sql}),
                 context=support_agent_context,
                 policy=strict_rows_policy,
             )
             raise AssertionError("Se esperaba HitlRequiredError por filas estimadas del plan")
         except HitlRequiredError as exc:
-            print(f"\n>>> [P3b] Raise HITL por filas estimadas del plan -> {exc}")
+            assert "filas estimadas" in exc.reason
+            print(f"\n>>> [P3b] HitlRequiredError (filas plan) -> {exc}")
 
-        # 2c. Ejecución real supera hitl_max_execution_timeout_s (0.001 s)
+        # 2c. Ejecución en vivo supera hitl_max_execution_timeout_s
         strict_exec_timeout_policy = ToolPolicy(
             expected_ro_user=settings.db_ro_user,
-            hitl_max_estimated_latency_ms=60_000.0,
+            hitl_max_estimated_latency_ms=float("inf"),
             hitl_max_estimated_rows=10_000_000,
             hitl_max_execution_timeout_s=0.001,
         )
@@ -1986,11 +2011,12 @@ if __name__ == "__main__":
                 context=support_agent_context,
                 policy=strict_exec_timeout_policy,
             )
-            raise AssertionError("Se esperaba HitlRequiredError por timeout de ejecución")
+            raise AssertionError("Se esperaba HitlRequiredError por timeout en vivo")
         except HitlRequiredError as exc:
-            print(f"\n>>> [P3c] Raise HITL por timeout de ejecución -> {exc}")
+            assert "Timeout" in exc.reason
+            print(f"\n>>> [P3c] HitlRequiredError (timeout en vivo) -> {exc}")
 
-        # 2d. Consulta normal dentro de los umbrales -> ejecuta sin error
+        # 2d. Consulta SELECT autorizada dentro de los umbrales
         test_sql = (
             "SELECT 'Grupo ' || (row_number() OVER () % 3) AS grupo, salesamount "
             "FROM sales LIMIT 15"
@@ -2005,7 +2031,7 @@ if __name__ == "__main__":
         )
         assert valid_query.ok
         dataset_id = valid_query.metadata["dataset_id"]
-        show_tool_result("[P3d] execute_query_tool (SELECT normal dentro de umbrales)", valid_query)
+        show_tool_result("[P3d] execute_query_tool (SELECT autorizado)", valid_query)
 
         # =====================================================================
         # 3. RESUMEN Y ORDENAMIENTO EN MEMORIA (summarize_dataframe_tool)
@@ -2100,20 +2126,20 @@ if __name__ == "__main__":
                 )
                 assert ref_res.ok
                 show_tool_result(f"[P6b] load_skill_reference_tool ({rel_path})", ref_res)
-        else:
-            missing_skill_res = registry.run(
-                ToolCall(
-                    tool_name="load_skill_instructions_tool",
-                    arguments={
-                        "skill_name": "skill-inexistente-test",
-                        "reason": "Verificar manejo controlado cuando una skill no existe.",
-                    },
-                ),
-                context=support_agent_context,
-                policy=policy,
-            )
-            assert not missing_skill_res.ok and missing_skill_res.metadata["error_type"] == "SkillNotFoundError"
-            show_tool_result("[P6] load_skill_instructions_tool (SkillNotFoundError controlado)", missing_skill_res)
+
+        missing_skill_res = registry.run(
+            ToolCall(
+                tool_name="load_skill_instructions_tool",
+                arguments={
+                    "skill_name": "skill-inexistente-test",
+                    "reason": "Verificar manejo controlado cuando una skill no existe.",
+                },
+            ),
+            context=support_agent_context,
+            policy=policy,
+        )
+        assert not missing_skill_res.ok and missing_skill_res.metadata["error_type"] == "SkillNotFoundError"
+        show_tool_result("[P6c] load_skill_instructions_tool (SkillNotFoundError controlado)", missing_skill_res)
 
         # =====================================================================
         # 6. MEMORIA PERSISTENTE (save, recall, supersede y aislamiento)
@@ -2198,7 +2224,7 @@ if __name__ == "__main__":
         assert supersede_res.ok
         show_tool_result("[P7e] supersede_memory_tool", supersede_res)
 
-        print("\n>>> TODAS LAS PRUEBAS PASARON EXITOSAMENTE.")
+        print("\n>>> TODAS LAS PRUEBAS DE LAS 8 TOOLS PASARON EXITOSAMENTE.")
 
     finally:
         try:

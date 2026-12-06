@@ -21,7 +21,7 @@ SHORT_ACK_TOKENS = {
     "nop",
 }
 
-MIN_PROMPT_LENGTH = 11
+MIN_PROMPT_LENGTH = 0
 MAX_PROMPT_LENGTH = 5000
 
 def message_validator(mensaje: str) -> str:

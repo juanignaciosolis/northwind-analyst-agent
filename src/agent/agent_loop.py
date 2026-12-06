@@ -1,40 +1,76 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 import copy
-import time
 import json
-from typing import Any, Literal, Callable
 from pathlib import Path
+import time
+from typing import Any, Callable, Literal
 import uuid
+
+from pydantic import BaseModel, Field
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
-console = Console()
-
-from pydantic import BaseModel, Field
-
-from src.agent.tools.tools import ToolResult, HitlRequiredError
-from src.agent.tools.tools import ToolCall, Tool, ExecutionContext, ToolRegistry, ToolPolicy
-from src.agent.tools.tools import execute_query_tool, summarize_dataframe_tool, create_plotly_chart_tool
-from src.agent.tools.tools import load_skill_instructions_tool, load_skill_reference_tool
-from src.agent.tools.tools import QuerySchema, SummarizeSchema, CreateChartSchema, LoadSkillSchema, LoadResourceSchema
-from src.agent.tools.tools import recall_memory_tool, supersede_memory_tool, save_memory_tool, RecallMemoryArgs, SupersedeMemoryArgs, SaveMemoryArgs
-from src.agent.skills.skills import SkillLoader
-from src.prompts.system_prompt import agent_system_prompt, zero_shot_system_prompt, agent_skills_system_prompt
-from src.settings import settings
-from src.agent.llm import build_provider
-from src.agent.llm.contract import LLMProvider
-from contextlib import contextmanager
-from src.utils.database import create_db_pool, inspect_db_pool_permissions
 from src.agent.artifacts.conversation_history import Conversation
 from src.agent.artifacts.permanent_memory import PostgresMemoryStore
-from src.utils.helpers import log_agent_event, select_session_id
+from src.agent.hitl.hitl import (
+    AgentRunState,
+    JsonCheckpointStore,
+    ProposedAction,
+    add_event,
+    apply_human_decision,
+    prepare_action,
+    reauthorize_current_action,
+)
+from src.agent.llm import build_provider
+from src.agent.llm.contract import LLMProvider
+from src.agent.skills.skills import SkillLoader
+from src.agent.tools.tools import (
+    CreateChartSchema,
+    ExecutionContext,
+    HitlRequiredError,
+    LoadResourceSchema,
+    LoadSkillSchema,
+    QuerySchema,
+    RecallMemoryArgs,
+    SaveMemoryArgs,
+    SummarizeSchema,
+    SupersedeMemoryArgs,
+    Tool,
+    ToolCall,
+    ToolPolicy,
+    ToolRegistry,
+    ToolResult,
+    create_plotly_chart_tool,
+    execute_query_tool,
+    inspect_query_plan,
+    load_skill_instructions_tool,
+    load_skill_reference_tool,
+    recall_memory_tool,
+    save_memory_tool,
+    summarize_dataframe_tool,
+    supersede_memory_tool,
+    validate_readonly_select_sql,
+)
+from src.prompts.system_prompt import agent_skills_system_prompt
+from src.settings import settings
 from src.utils.context import prepare_agent_input
+from src.utils.database import create_db_pool, inspect_db_pool_permissions
+from src.utils.helpers import log_agent_event, select_session_id
+
+console = Console()
+
+DEFAULT_CHECKPOINT_PATH = (
+    Path(__file__).resolve().parent / "artifacts" / "hitl_checkpoints.json"
+)
+EXIT_COMMANDS = {"salir", "exit", "quit", "q", ":q"}
 
 
 class AgentDecision(BaseModel):
     """Representa la decisión del modelo/router para el próximo paso."""
+
     action: Literal["tool", "final"]
     tool_name: str | None = None
     arguments: dict[str, Any] = Field(default_factory=dict)
@@ -50,9 +86,8 @@ SENSITIVE_MARKERS = {
     "password",
     "credential",
     "database",
-    "password",
     "host",
-    "user"
+    "user",
 }
 
 
@@ -64,13 +99,12 @@ def decide_next(
     observations: list[ToolResult] | None = None,
     history: list[dict[str, str]] | None = None,
 ) -> AgentDecision:
-
     call = client.generate(
         prompt=user_message,
         system=system_prompt,
         available_tools=available_tools,
         tool_results=observations,
-        history=history
+        history=history,
     )
     response = getattr(call, "result", call)
 
@@ -108,26 +142,253 @@ def sanitize_for_trace(value):
     return value
 
 
-def prompt_hitl_approval(reason: str, query: str) -> bool:
-    """Interrumpe en consola y solicita aprobación humana ante un disparador HITL."""
+def prompt_human_decision(action: ProposedAction, actor: str) -> dict[str, Any] | None:
+    """Muestra la ProposedAction en consola. Devuelve None si el usuario se desconecta o pospone."""
+    evidence_lines = "\n".join(f"  - {ev}" for ev in action.evidence_used) or "  - (sin evidencia)"
     console.print()
     console.print(
         Panel(
-            f"[bold yellow]{reason}[/bold yellow]\n\n"
-            f"[bold]Consulta SQL propuesta:[/bold]\n[cyan]{query}[/cyan]",
-            title="[bold red]Aprobación Humana Requerida (HITL)[/bold red]",
+            f"[bold]Action ID:[/bold] {action.action_id} (v{action.version})\n"
+            f"[bold]Tool:[/bold] {action.tool_name} | [bold]Riesgo:[/bold] [yellow]{action.risk_level}[/yellow]\n"
+            f"[bold]Args Hash:[/bold] [dim]{action.args_hash[:16]}...[/dim]\n\n"
+            f"[bold yellow]Motivo:[/bold yellow]\n{action.rationale}\n\n"
+            f"[bold]Evidencia:[/bold]\n{evidence_lines}\n\n"
+            f"[bold]Consulta SQL propuesta:[/bold]\n[cyan]{action.args.get('query', '')}[/cyan]",
+            title="[bold red]Human Gate — Revisión de Propuesta (HITL)[/bold red]",
             border_style="yellow",
         )
     )
-    try:
-        answer = console.input(
-            "[bold yellow]¿Autorizás ejecutar esta consulta de todos modos? [s/N]: [/bold yellow]"
-        ).strip().lower()
-    except (KeyboardInterrupt, EOFError):
-        console.print("\n[dim]Aprobación cancelada.[/dim]")
-        return False
 
-    return answer in {"s", "si", "sí", "y", "yes"}
+    try:
+        while True:
+            raw_choice = console.input(
+                "[bold yellow]Decisión [approve (a) / edit (e) / reject (r) / posponer (p)]: [/bold yellow]"
+            ).strip().lower()
+
+            if raw_choice in {"p", "posponer", "defer", "salir", "exit"}:
+                return None
+
+            if raw_choice in {"a", "approve", "s", "si", "sí"}:
+                comment = console.input("[dim]Comentario opcional: [/dim]").strip()
+                return {
+                    "decision": "approve",
+                    "actor": actor,
+                    "action_id": action.action_id,
+                    "proposal_version": action.version,
+                    "args_hash": action.args_hash,
+                    "comment": comment,
+                }
+
+            if raw_choice in {"e", "edit"}:
+                new_query = console.input("[bold cyan]Nueva consulta SQL (query): [/bold cyan]").strip()
+                comment = console.input("[dim]Motivo de la edición: [/dim]").strip()
+                return {
+                    "decision": "edit",
+                    "actor": actor,
+                    "action_id": action.action_id,
+                    "proposal_version": action.version,
+                    "args_hash": action.args_hash,
+                    "edited_args": {"query": new_query} if new_query else {},
+                    "comment": comment,
+                }
+
+            if raw_choice in {"r", "reject", "n", "no"}:
+                comment = console.input("[dim]Motivo del rechazo (opcional): [/dim]").strip()
+                return {
+                    "decision": "reject",
+                    "actor": actor,
+                    "action_id": action.action_id,
+                    "proposal_version": action.version,
+                    "args_hash": action.args_hash,
+                    "comment": comment,
+                }
+
+            console.print("[red]Opción inválida. Elegí a, e, r o p.[/red]")
+    except (KeyboardInterrupt, EOFError):
+        return None
+
+
+def _resolve_hitl_gate(
+    run_state: AgentRunState,
+    *,
+    context: ExecutionContext,
+    registry: ToolRegistry,
+    policy: ToolPolicy,
+    allowed_kinds: Any,
+    checkpoint_store: JsonCheckpointStore,
+    human_decision_fn: Callable[[ProposedAction, str], dict[str, Any] | None],
+    hitl_approved_timeout_s: float,
+) -> tuple[AgentRunState, ToolResult | None, float]:
+    """Ejecuta el ciclo C11: Human Gate (approve/edit/reject) -> Policy Gate -> Ejecución."""
+    paused_seconds = 0.0
+
+    # 1. Human Gate (soporta múltiples rondas si el revisor elige 'edit')
+    while run_state.status == "waiting_for_approval":
+        assert run_state.pending_action is not None
+        pause_started = time.perf_counter()
+        decision_payload = human_decision_fn(
+            run_state.pending_action,
+            context.user_id,
+        )
+        paused_seconds += time.perf_counter() - pause_started
+
+        if decision_payload is None:
+            console.print(
+                f"\n[yellow]Aprobación pendiente guardada (run_id={run_state.run_id}, "
+                f"v{run_state.pending_action.version}). Se exigirá al volver a esta sesión.[/yellow]"
+            )
+            return run_state, None, paused_seconds
+
+        try:
+            run_state = apply_human_decision(
+                run_state,
+                decision_payload,
+                editable_fields={"query"},
+            )
+
+            # Recalcular validación SQL y plan EXPLAIN si la consulta fue editada
+            edited_action = run_state.pending_action
+            if (
+                run_state.status == "waiting_for_approval"
+                and edited_action is not None
+                and edited_action.tool_name == "execute_query_tool"
+            ):
+                edited_query = str(edited_action.args.get("query", ""))
+                sql_error = validate_readonly_select_sql(edited_query)
+                if sql_error:
+                    edited_action.rationale = f"Alerta de política SQL tras edición: {sql_error}"
+                    edited_action.evidence_used = ["validate_readonly_select_sql=rejected"]
+                    edited_action.risk_level = "high"
+                elif context.db_pool is not None:
+                    try:
+                        metrics = inspect_query_plan(
+                            context.db_pool,
+                            edited_query,
+                            cost_to_ms_factor=policy.cost_to_ms_factor,
+                        )
+                        edited_action.evidence_used = [
+                            f"node_types={metrics.get('node_types', [])}",
+                            f"total_cost={metrics.get('total_cost', 0.0)}",
+                            f"plan_rows={metrics.get('plan_rows', 0)}",
+                            f"estimated_latency_ms={metrics.get('estimated_latency_ms', 0.0)} ms",
+                        ]
+                        needs_hitl, reason = policy.requires_query_hitl(metrics)
+                        if needs_hitl:
+                            edited_action.rationale = reason
+                            edited_action.risk_level = (
+                                "high"
+                                if metrics.get("plan_rows", 0) > policy.hitl_max_estimated_rows * 2
+                                else "medium"
+                            )
+                        else:
+                            edited_action.rationale = (
+                                f"Consulta editada dentro de los umbrales HITL "
+                                f"(plan_rows={metrics.get('plan_rows', 0):,}, "
+                                f"estimated_latency_ms={metrics.get('estimated_latency_ms', 0.0)} ms). "
+                                "Confirmá con 'approve (a)' para pasar al Policy Gate y ejecutar."
+                            )
+                            edited_action.risk_level = "low"
+                    except Exception as plan_exc:
+                        edited_action.rationale = f"Error en EXPLAIN de la consulta editada: {plan_exc}"
+                        edited_action.evidence_used = ["EXPLAIN falló — volvé a editar (e)"]
+                        edited_action.risk_level = "high"
+
+            run_state = checkpoint_store.save(run_state)
+        except ValueError as edit_err:
+            console.print(f"[red]Edición inválida:[/red] {edit_err}")
+
+    # 2. Rechazo humano -> rechaza la acción sin ejecutarla
+    if run_state.status == "rejected":
+        console.print("[yellow]Acción rechazada por el usuario.[/yellow]")
+        reason = run_state.pending_action.rationale if run_state.pending_action else ""
+        result = ToolResult(
+            ok=False,
+            content=(
+                f"Acción rechazada por el usuario en revisión humana (HITL): {reason}. "
+                "Informa al usuario o reformula la consulta con filtros más acotados."
+            ),
+            metadata={
+                "error_type": "HitlRejectedByUser",
+                "hitl_run_id": run_state.run_id,
+                "checkpoint_version": run_state.checkpoint_version,
+            },
+        )
+        return run_state, result, paused_seconds
+
+    # 3. Aprobación humana -> pasa obligatoriamente por el Policy Gate
+    run_state, validated_args, policy_error = reauthorize_current_action(
+        run_state,
+        policy_registry=registry,
+        policy=policy,
+        base_context=context,
+    )
+    run_state = checkpoint_store.save(run_state)
+
+    if policy_error or validated_args is None:
+        console.print(f"[bold red]Policy Gate denegó la ejecución:[/bold red] {policy_error}")
+        result = ToolResult(
+            ok=False,
+            content=policy_error or "Denegado por política tras aprobación humana.",
+            metadata={
+                "error_type": "authorization_error",
+                "hitl_run_id": run_state.run_id,
+                "checkpoint_version": run_state.checkpoint_version,
+            },
+        )
+        return run_state, result, paused_seconds
+
+    # 4. Autorizado por Policy -> ejecutar elevando únicamente los umbrales HITL
+    approved_action = run_state.pending_action
+    assert approved_action is not None
+
+    approved_policy = copy.copy(policy)
+    approved_policy.hitl_max_estimated_latency_ms = float("inf")
+    approved_policy.hitl_max_estimated_rows = 10**9
+    approved_policy.hitl_max_execution_timeout_s = max(
+        policy.hitl_max_execution_timeout_s,
+        hitl_approved_timeout_s,
+    )
+
+    try:
+        result = registry.run(
+            ToolCall(tool_name=approved_action.tool_name, arguments=validated_args),
+            allowed_kinds=allowed_kinds,
+            context=context,
+            policy=approved_policy,
+        )
+        run_state.status = "completed" if result.ok else "failed"
+        run_state.result = result.model_dump()
+        add_event(
+            run_state,
+            "action_executed",
+            action_id=approved_action.action_id,
+            proposal_version=approved_action.version,
+            idempotency_key=approved_action.idempotency_key,
+            ok=result.ok,
+        )
+        run_state = checkpoint_store.save(run_state)
+        result.metadata = {
+            **result.metadata,
+            "arguments": approved_action.args,
+            "hitl_run_id": run_state.run_id,
+            "idempotency_key": approved_action.idempotency_key,
+            "checkpoint_version": run_state.checkpoint_version,
+        }
+        return run_state, result, paused_seconds
+
+    except HitlRequiredError as second_exc:
+        run_state.status = "failed"
+        add_event(run_state, "action_failed", reason=str(second_exc))
+        run_state = checkpoint_store.save(run_state)
+        result = ToolResult(
+            ok=False,
+            content=f"La consulta excedió incluso el tiempo extendido aprobado: {second_exc}",
+            metadata={
+                "error_type": "HitlApprovedTimeoutExceeded",
+                "hitl_run_id": run_state.run_id,
+            },
+        )
+        return run_state, result, paused_seconds
 
 
 @contextmanager
@@ -141,8 +402,9 @@ def agent_session(
     session_id: str | None = None,
     project_id: str = "",
     course_id: str = "",
+    checkpoint_store: JsonCheckpointStore | None = None,
 ):
-    """Administrador de contexto que gestiona la infraestructura de la sesión."""
+    """Administrador de contexto que gestiona pools, permisos y detección de HITL pendiente."""
     ro_db_pool = None
     rw_db_pool = None
 
@@ -161,6 +423,9 @@ def agent_session(
         )
         conv = conversation or Conversation(session_id=resolved_session_id)
 
+        store = checkpoint_store or JsonCheckpointStore(DEFAULT_CHECKPOINT_PATH)
+        pending_run = store.find_pending_by_thread(resolved_session_id)
+
         context = ExecutionContext(
             user_id=user_id,
             session_id=resolved_session_id,
@@ -178,6 +443,8 @@ def agent_session(
             db_has_write_permissions=ro_perms["db_has_write_permissions"],
             write_db_pool=rw_db_pool,
             memory_store=memory_store,
+            checkpoint_store=store,
+            pending_hitl_run=pending_run,
         )
         yield context
 
@@ -191,7 +458,7 @@ def agent_session(
 def run_basic_agent(
     client: LLMProvider,
     system_prompt: str | None,
-    user_message: str,
+    user_message: str | None,
     registry: ToolRegistry,
     decide_next,
     *,
@@ -205,10 +472,10 @@ def run_basic_agent(
     keep_last_messages: int = 10,
     total_budget_tokens: int = 16000,
     reserve_output_tokens: int = 1500,
-    hitl_approval_fn: Callable[[str, str], bool] = prompt_hitl_approval,
+    human_decision_fn: Callable[[ProposedAction, str], dict[str, Any] | None] = prompt_human_decision,
     hitl_approved_timeout_s: float = 30.0,
 ) -> dict[str, Any]:
-    """Ejecuta Decide -> Act -> Observe con presupuestación previa y corte HITL en pantalla."""
+    """Ejecuta Decide -> Act -> Observe y gestiona el Human Gate (incluyendo reanudación)."""
     observations: list[ToolResult] = []
     trace: list[dict[str, Any]] = []
     started = time.perf_counter()
@@ -216,6 +483,87 @@ def run_basic_agent(
 
     run_id = context.run_id if context is not None else None
     conv = context.conversation if context is not None else None
+    store: JsonCheckpointStore = (
+        context.checkpoint_store
+        if (context is not None and context.checkpoint_store is not None)
+        else JsonCheckpointStore(DEFAULT_CHECKPOINT_PATH)
+    )
+
+    pending_run: AgentRunState | None = (
+        context.pending_hitl_run if context is not None else None
+    )
+    resolved_user_message = (
+        pending_run.user_message if pending_run is not None else (user_message or "")
+    )
+    if not resolved_user_message:
+        raise ValueError("Se requiere `user_message` o un run HITL pendiente en `context`.")
+
+    # Si la sesión tiene una aprobación HITL pendiente, obligar a resolverla primero
+    if pending_run is not None and context is not None and policy is not None:
+        console.print(
+            Panel(
+                f"[bold yellow]Tenés una acción HITL pendiente de una sesión anterior[/bold yellow]\n"
+                f"Run ID: [bold]{pending_run.run_id}[/bold] | Estado: [bold]{pending_run.status}[/bold]\n"
+                f"Consulta original: [italic]{pending_run.user_message}[/italic]",
+                title="[bold red]Sesión Retomada — Acción Requerida[/bold red]",
+                border_style="yellow",
+            )
+        )
+        pending_run, resolved_result, _ = _resolve_hitl_gate(
+            pending_run,
+            context=context,
+            registry=registry,
+            policy=policy,
+            allowed_kinds=allowed_kinds,
+            checkpoint_store=store,
+            human_decision_fn=human_decision_fn,
+            hitl_approved_timeout_s=hitl_approved_timeout_s,
+        )
+        if resolved_result is None:
+            context.pending_hitl_run = pending_run
+            return {
+                "answer": "",
+                "user_message": resolved_user_message,
+                "trace": trace,
+                "observations": observations,
+                "stop_reason": "waiting_for_approval",
+            }
+
+        context.pending_hitl_run = None
+        if pending_run.pending_action is not None:
+            resolved_result.metadata.setdefault("name", pending_run.pending_action.tool_name)
+            resolved_result.metadata.setdefault("arguments", pending_run.pending_action.args)
+
+        raw_model_content = pending_run.context_capsule.get("model_content")
+        restored_model_content = None
+        if isinstance(raw_model_content, dict):
+            try:
+                from google.genai import types as genai_types
+
+                restored_model_content = genai_types.Content.model_validate(raw_model_content)
+            except Exception:
+                restored_model_content = raw_model_content
+
+        if restored_model_content is not None:
+            resolved_result.metadata["model_content"] = restored_model_content
+            observations.append(resolved_result)
+        else:
+            tool_label = resolved_result.metadata.get("name", "execute_query_tool")
+            resolved_user_message = (
+                f"{resolved_user_message}\n\n"
+                f"[Observación de herramienta ejecutada tras aprobación HITL ({tool_label})]:\n"
+                f"{resolved_result.content}"
+            )
+
+        tool_calls += 1
+        trace.append({
+            "run_id": run_id,
+            "step": 0,
+            "event": "hitl_resumed_observation",
+            "tool": resolved_result.metadata.get("name"),
+            "observation": sanitize_for_trace(resolved_result.model_dump()),
+        })
+
     available_tools = registry.function_declarations(
         context=context,
         policy=policy,
@@ -228,6 +576,7 @@ def run_basic_agent(
             log_agent_event("warn", message="Se alcanzó el límite de tiempo.")
             return {
                 "answer": "Se alcanzó el límite de tiempo.",
+                "user_message": resolved_user_message,
                 "trace": trace,
                 "observations": observations,
                 "stop_reason": "timeout",
@@ -235,7 +584,7 @@ def run_basic_agent(
 
         prepared = prepare_agent_input(
             system_prompt=system_prompt,
-            user_message=user_message,
+            user_message=resolved_user_message,
             available_tools=available_tools,
             observations=observations,
             conversation=conv,
@@ -271,6 +620,7 @@ def run_basic_agent(
             log_agent_event("final", message=final_text)
             return {
                 "answer": final_text,
+                "user_message": resolved_user_message,
                 "trace": trace,
                 "observations": observations,
                 "stop_reason": "final_answer",
@@ -280,6 +630,7 @@ def run_basic_agent(
             log_agent_event("warn", message="Se alcanzó el presupuesto de Tool Calls.")
             return {
                 "answer": "Se alcanzó el presupuesto de Tool Calls.",
+                "user_message": resolved_user_message,
                 "trace": trace,
                 "observations": observations,
                 "stop_reason": "budget",
@@ -289,6 +640,7 @@ def run_basic_agent(
             log_agent_event("warn", message="Decisión inválida: falta tool_name.")
             return {
                 "answer": "Decisión inválida: falta tool_name.",
+                "user_message": resolved_user_message,
                 "trace": trace,
                 "observations": observations,
                 "stop_reason": "unrecoverable_error",
@@ -313,80 +665,68 @@ def run_basic_agent(
                 policy=policy,
             )
         except HitlRequiredError as hitl_exc:
-            log_agent_event(
-                "warn",
-                message=f"HITL disparado en '{decision.tool_name}': {hitl_exc}",
-            )
-            trace.append({
-                "run_id": run_id,
-                "step": step,
-                "event": "hitl_triggered",
-                "tool": decision.tool_name,
-                "reason": str(hitl_exc),
-            })
+            if context is None or policy is None:
+                raise
 
-            # Pausar cronómetro mientras el usuario decide en pantalla
-            pause_started = time.perf_counter()
-            approved = hitl_approval_fn(
-                str(hitl_exc),
-                str(decision.arguments.get("query", "")),
-            )
-            started += time.perf_counter() - pause_started
-
-            if approved and policy is not None:
-                console.print("[green]Ejecución aprobada por el usuario.[/green]")
-                trace.append({
-                    "run_id": run_id,
-                    "step": step,
-                    "event": "hitl_approved",
-                    "tool": decision.tool_name,
-                })
-
-                # Mantener reglas de seguridad (read-only), elevando solo los umbrales HITL
-                approved_policy = copy.copy(policy)
-                approved_policy.hitl_max_estimated_latency_ms = float("inf")
-                approved_policy.hitl_max_estimated_rows = 10**9
-                approved_policy.hitl_max_execution_timeout_s = max(
-                    policy.hitl_max_execution_timeout_s,
-                    hitl_approved_timeout_s,
+            serialized_content = (
+                decision.model_content.model_dump(mode="json")
+                if hasattr(decision.model_content, "model_dump")
+                else (
+                    decision.model_content
+                    if isinstance(decision.model_content, dict)
+                    else None
                 )
+            )
+            hitl_run_id = f"{context.run_id}-s{step}-{uuid.uuid4().hex[:6]}"
+            run_state = AgentRunState(
+                run_id=hitl_run_id,
+                thread_id=context.session_id,
+                user_message=resolved_user_message,
+                context_capsule={
+                    "user_id": context.user_id,
+                    "role": str(context.role),
+                    "project_id": context.project_id,
+                    "model_content": serialized_content,
+                },
+            )
+            prepare_action(
+                run_state,
+                tool_name=decision.tool_name,
+                args=decision.arguments,
+                rationale=hitl_exc.reason,
+                evidence_used=hitl_exc.evidence,
+                risk_level=hitl_exc.risk_level,
+            )
+            run_state = store.save(run_state)
 
-                try:
-                    result = registry.run(
-                        call,
-                        allowed_kinds=allowed_kinds,
-                        context=context,
-                        policy=approved_policy,
-                    )
-                except HitlRequiredError as second_exc:
-                    result = ToolResult(
-                        ok=False,
-                        content=(
-                            f"La consulta excedió incluso el tiempo extendido tras aprobación HITL: {second_exc}"
-                        ),
-                        metadata={"error_type": "HitlApprovedTimeoutExceeded"},
-                    )
-            else:
-                console.print("[yellow]Ejecución rechazada por el usuario.[/yellow]")
-                trace.append({
-                    "run_id": run_id,
-                    "step": step,
-                    "event": "hitl_rejected",
-                    "tool": decision.tool_name,
-                })
-                result = ToolResult(
-                    ok=False,
-                    content=(
-                        f"Ejecución rechazada por el usuario en revisión humana (HITL): {hitl_exc}. "
-                        "Informa al usuario o reformula la consulta con filtros más acotados (por ejemplo, LIMIT o rango de fechas)."
-                    ),
-                    metadata={"error_type": "HitlRejectedByUser"},
-                )
+            run_state, resolved_result, paused_seconds = _resolve_hitl_gate(
+                run_state,
+                context=context,
+                registry=registry,
+                policy=policy,
+                allowed_kinds=allowed_kinds,
+                checkpoint_store=store,
+                human_decision_fn=human_decision_fn,
+                hitl_approved_timeout_s=hitl_approved_timeout_s,
+            )
+            started += paused_seconds
+
+            if resolved_result is None:
+                context.pending_hitl_run = run_state
+                return {
+                    "answer": "",
+                    "user_message": resolved_user_message,
+                    "trace": trace,
+                    "observations": observations,
+                    "stop_reason": "waiting_for_approval",
+                }
+
+            result = resolved_result
 
         if result.metadata is None:
             result.metadata = {}
-        result.metadata["name"] = decision.tool_name
-        result.metadata["arguments"] = decision.arguments
+        result.metadata.setdefault("name", decision.tool_name)
+        result.metadata.setdefault("arguments", decision.arguments)
         result.metadata["model_content"] = decision.model_content
 
         tool_calls += 1
@@ -409,81 +749,214 @@ def run_basic_agent(
     log_agent_event("warn", message="Se alcanzó el máximo de pasos.")
     return {
         "answer": "Se alcanzó el máximo de pasos.",
+        "user_message": resolved_user_message,
         "trace": trace,
         "observations": observations,
         "stop_reason": "max_steps",
     }
 
 
-if __name__ == "__main__":
+def render_budget_trace(trace: list[dict[str, Any]]) -> None:
+    budget_events = [
+        ev for ev in trace
+        if ev.get("event") == "context_budget"
+    ]
+    if not budget_events:
+        return
 
-    def render_budget_trace(trace: list[dict[str, Any]]) -> None:
-        budget_events = [
-            ev for ev in trace
-            if ev.get("event") == "context_budget"
-        ]
-        if not budget_events:
-            return
+    table = Table(
+        title="Presupuesto de Contexto por Paso",
+        title_style="bold magenta",
+        header_style="bold cyan",
+        border_style="dim",
+    )
+    table.add_column("Step", justify="right")
+    table.add_column("Uso", justify="right")
+    table.add_column("Fixed", justify="right")
+    table.add_column("Obs", justify="right")
+    table.add_column("Hist", justify="right")
+    table.add_column("Recortes", justify="left")
 
-        table = Table(
-            title="Presupuesto de Contexto por Paso",
-            title_style="bold magenta",
-            header_style="bold cyan",
-            border_style="dim",
+    cut_details: list[str] = []
+
+    for ev in budget_events:
+        b = ev["budget"]
+        pct = (b["used_input_tokens"] / b["input_budget_tokens"]) * 100
+        color = "green" if pct < 75 else ("yellow" if pct < 95 else "red")
+
+        cuts: list[str] = []
+        if b["history_dropped_messages"]:
+            cuts.append(f"hist -{b['history_dropped_messages']} msgs")
+            cut_details.append(
+                f"[bold yellow]Step {ev['step']} | History:[/bold yellow] "
+                f"se descartaron los {b['history_dropped_messages']} mensajes más viejos "
+                f"(restan {b['history_tokens']} tok en history)."
+            )
+
+        for t in b["observations_truncated"]:
+            cuts.append(f"{t['tool']} ({t['before_tokens']}→{t['after_tokens']})")
+            preview = t.get("preview", "").replace("\n", " ")
+            cut_details.append(
+                f"[bold red]Step {ev['step']} | Obs [{t['index']}] {t['tool']}[/bold red] "
+                f"({t['before_tokens']} → {t['after_tokens']} tok)\n"
+                f"  [dim]Quedó:[/dim] {preview!r}"
+            )
+
+        table.add_row(
+            str(ev["step"]),
+            f"[{color}]{b['used_input_tokens']}/{b['input_budget_tokens']} ({pct:.1f}%)[/{color}]",
+            str(b["fixed_tokens"]),
+            str(b["observations_tokens"]),
+            str(b["history_tokens"]),
+            ", ".join(cuts) if cuts else "[dim]ninguno[/dim]",
         )
-        table.add_column("Step", justify="right")
-        table.add_column("Uso", justify="right")
-        table.add_column("Fixed", justify="right")
-        table.add_column("Obs", justify="right")
-        table.add_column("Hist", justify="right")
-        table.add_column("Recortes", justify="left")
 
-        cut_details: list[str] = []
+    console.print()
+    console.print(table)
 
-        for ev in budget_events:
-            b = ev["budget"]
-            pct = (b["used_input_tokens"] / b["input_budget_tokens"]) * 100
-            color = "green" if pct < 75 else ("yellow" if pct < 95 else "red")
+    if cut_details:
+        console.print(
+            Panel(
+                "\n\n".join(cut_details),
+                title="[bold red]Detalle de Recortes[/bold red]",
+                border_style="red",
+            )
+        )
 
-            cuts: list[str] = []
-            if b["history_dropped_messages"]:
-                cuts.append(f"hist -{b['history_dropped_messages']} msgs")
-                cut_details.append(
-                    f"[bold yellow]Step {ev['step']} | History:[/bold yellow] "
-                    f"se descartaron los {b['history_dropped_messages']} mensajes más viejos "
-                    f"(restan {b['history_tokens']} tok en history)."
-                )
 
-            for t in b["observations_truncated"]:
-                cuts.append(f"{t['tool']} ({t['before_tokens']}→{t['after_tokens']})")
-                preview = t.get("preview", "").replace("\n", " ")
-                cut_details.append(
-                    f"[bold red]Step {ev['step']} | Obs [{t['index']}] {t['tool']}[/bold red] "
-                    f"({t['before_tokens']} → {t['after_tokens']} tok)\n"
-                    f"  [dim]Quedó:[/dim] {preview!r}"
-                )
+def run_chat_session(
+    client: LLMProvider,
+    system_prompt: str | None,
+    registry: ToolRegistry,
+    policy: ToolPolicy,
+    *,
+    user_id: str = "support-agent-demo",
+    role: str = "support_agent",
+    skill_loaders: list[SkillLoader] | None = None,
+    project_id: str = "northwind",
+    session_id: str | None = None,
+    checkpoint_store: JsonCheckpointStore | None = None,
+    max_steps: int = 20,
+    max_seconds: float = 100000.0,
+    max_tool_calls: int = 10,
+    keep_last_messages: int = 10,
+    total_budget_tokens: int = 16000,
+    reserve_output_tokens: int = 1500,
+    hitl_approved_timeout_s: float = 30.0,
+) -> None:
+    """Inicia o retoma una sesión, resuelve HITL pendientes por defecto y corre el chat."""
+    with agent_session(
+        user_id=user_id,
+        role=role,
+        skill_loaders=skill_loaders,
+        project_id=project_id,
+        session_id=session_id,
+        checkpoint_store=checkpoint_store,
+    ) as context:
+        conv = context.conversation
 
-            table.add_row(
-                str(ev["step"]),
-                f"[{color}]{b['used_input_tokens']}/{b['input_budget_tokens']} ({pct:.1f}%)[/{color}]",
-                str(b["fixed_tokens"]),
-                str(b["observations_tokens"]),
-                str(b["history_tokens"]),
-                ", ".join(cuts) if cuts else "[dim]ninguno[/dim]",
+        console.print(
+            Panel.fit(
+                f"[bold cyan]Chat Northwind Analyst[/bold cyan]\n"
+                f"Sesión: [bold]{context.session_id}[/bold]\n"
+                f"Escribí [bold]salir[/bold] para terminar.",
+                border_style="cyan",
+            )
+        )
+
+        # Resolución automática al iniciar/retomar sesión si quedó un HITL pendiente
+        if context.pending_hitl_run is not None:
+            resumed_run = run_basic_agent(
+                client,
+                system_prompt=system_prompt,
+                user_message=None,
+                registry=registry,
+                decide_next=decide_next,
+                token_counter=client.count_tokens,
+                max_steps=max_steps,
+                max_seconds=max_seconds,
+                context=context,
+                policy=policy,
+                max_tool_calls=max_tool_calls,
+                keep_last_messages=keep_last_messages,
+                total_budget_tokens=total_budget_tokens,
+                reserve_output_tokens=reserve_output_tokens,
+                hitl_approved_timeout_s=hitl_approved_timeout_s,
+            )
+            if (
+                conv is not None
+                and resumed_run["stop_reason"] == "final_answer"
+                and resumed_run["answer"].strip()
+            ):
+                conv.add("user", resumed_run["user_message"])
+                conv.add("assistant", resumed_run["answer"])
+                if len(conv.messages) > keep_last_messages:
+                    conv.compact(keep_last=keep_last_messages)
+            if resumed_run["stop_reason"] not in {"final_answer", "waiting_for_approval"}:
+                console.print(f"[yellow]Stop reason:[/yellow] {resumed_run['stop_reason']}")
+            render_budget_trace(resumed_run["trace"])
+
+            if resumed_run["stop_reason"] == "waiting_for_approval":
+                console.print("[dim]Sesión cerrada con aprobación aún pendiente.[/dim]")
+                return
+
+        turn = 0
+        while True:
+            try:
+                user_input = console.input("\n[bold blue]Vos > [/bold blue]").strip()
+            except (KeyboardInterrupt, EOFError):
+                console.print("\n[dim]Sesión finalizada.[/dim]")
+                break
+
+            if not user_input:
+                continue
+
+            if user_input.lower() in EXIT_COMMANDS:
+                console.print("[dim]Cerrando sesión... ¡Hasta luego![/dim]")
+                break
+
+            turn += 1
+            console.print(f"[dim]Turno {turn}[/dim]")
+
+            agent_run = run_basic_agent(
+                client,
+                system_prompt=system_prompt,
+                user_message=user_input,
+                registry=registry,
+                decide_next=decide_next,
+                token_counter=client.count_tokens,
+                max_steps=max_steps,
+                max_seconds=max_seconds,
+                context=context,
+                policy=policy,
+                max_tool_calls=max_tool_calls,
+                keep_last_messages=keep_last_messages,
+                total_budget_tokens=total_budget_tokens,
+                reserve_output_tokens=reserve_output_tokens,
+                hitl_approved_timeout_s=hitl_approved_timeout_s,
             )
 
-        console.print()
-        console.print(table)
+            if (
+                conv is not None
+                and agent_run["stop_reason"] == "final_answer"
+                and agent_run["answer"].strip()
+            ):
+                conv.add("user", agent_run["user_message"])
+                conv.add("assistant", agent_run["answer"])
+                if len(conv.messages) > keep_last_messages:
+                    conv.compact(keep_last=keep_last_messages)
+            if agent_run["stop_reason"] not in {"final_answer", "waiting_for_approval"}:
+                console.print(f"[yellow]Stop reason:[/yellow] {agent_run['stop_reason']}")
+            render_budget_trace(agent_run["trace"])
 
-        if cut_details:
-            console.print(
-                Panel(
-                    "\n\n".join(cut_details),
-                    title="[bold red]Detalle de Recortes[/bold red]",
-                    border_style="red",
+            if agent_run["stop_reason"] == "waiting_for_approval":
+                console.print(
+                    "[dim]Sesión pausada en espera de aprobación. Reconectate con el mismo session_id para continuar.[/dim]"
                 )
-            )
+                break
 
+
+if __name__ == "__main__":
     SKILL_DIR = Path(__file__).parent / "skills"
     system_prompt_content = agent_skills_system_prompt()
     northwind_dw_analytics = SkillLoader(SKILL_DIR)
@@ -491,11 +964,11 @@ if __name__ == "__main__":
 
     registry = ToolRegistry()
 
-    # Política de seguridad + umbrales HITL configurables
+    # Parámetros configurables que disparan HITL (tiempo plan, filas plan y timeout en vivo)
     policy = ToolPolicy(
         expected_ro_user=settings.db_ro_user,
         hitl_max_estimated_latency_ms=2000.0,
-        hitl_max_estimated_rows=10,
+        hitl_max_estimated_rows=500,
         hitl_max_execution_timeout_s=5.0,
         cost_to_ms_factor=0.2,
     )
@@ -642,78 +1115,14 @@ if __name__ == "__main__":
         )
     )
 
-    EXIT_COMMANDS = {"salir", "exit", "quit", "q", ":q"}
-    KEEP_LAST_MESSAGES = 10
-
     known_sessions: list[str] = []
     selected_session_id = select_session_id(known_sessions)
 
-    with agent_session(
-        user_id="support-agent-demo",
-        role="support_agent",
+    run_chat_session(
+        client=client,
+        system_prompt=system_prompt_content,
+        registry=registry,
+        policy=policy,
         skill_loaders=[northwind_dw_analytics],
-        project_id="northwind",
         session_id=selected_session_id,
-    ) as support_agent_context:
-        conv = support_agent_context.conversation
-
-        console.print(
-            Panel.fit(
-                f"[bold cyan]Chat Northwind Analyst[/bold cyan]\n"
-                f"Sesión: [bold]{support_agent_context.session_id}[/bold]\n"
-                f"Escribí [bold]salir[/bold] para terminar.",
-                border_style="cyan",
-            )
-        )
-
-        turn = 0
-        while True:
-            try:
-                user_input = console.input("\n[bold blue]Vos > [/bold blue]").strip()
-            except (KeyboardInterrupt, EOFError):
-                console.print("\n[dim]Sesión finalizada.[/dim]")
-                break
-
-            if not user_input:
-                continue
-
-            if user_input.lower() in EXIT_COMMANDS:
-                console.print("[dim]Cerrando sesión... ¡Hasta luego![/dim]")
-                break
-
-            turn += 1
-            console.print(f"[dim]Turno {turn}[/dim]")
-
-            agent_run = run_basic_agent(
-                client,
-                system_prompt=system_prompt_content,
-                user_message=user_input,
-                registry=registry,
-                decide_next=decide_next,
-                token_counter=client.count_tokens,
-                max_steps=20,
-                max_seconds=100000,
-                context=support_agent_context,
-                policy=policy,
-                max_tool_calls=10,
-                keep_last_messages=KEEP_LAST_MESSAGES,
-                total_budget_tokens=16000,
-                reserve_output_tokens=1500,
-            )
-
-            if (
-                conv is not None
-                and agent_run["stop_reason"] == "final_answer"
-                and agent_run["answer"].strip()
-            ):
-                conv.add("user", user_input)
-                conv.add("assistant", agent_run["answer"])
-                if len(conv.messages) > KEEP_LAST_MESSAGES:
-                    conv.compact(keep_last=KEEP_LAST_MESSAGES)
-
-            if agent_run["stop_reason"] != "final_answer":
-                console.print(
-                    f"[yellow]Stop reason:[/yellow] {agent_run['stop_reason']}"
-                )
-
-            render_budget_trace(agent_run["trace"])
+    )

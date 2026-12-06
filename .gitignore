@@ -42,6 +42,8 @@ northwind/
 # Artifacts
 artifacts/*.json
 src/agent/artifacts/*.html
+src/agent/artifacts/*.json
+
 
 # Utils
 tests/populate_dataset.py
