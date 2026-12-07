@@ -1,6 +1,6 @@
 ---
 name: northwind-dw-analytics
-description: "Consulta y analiza el Data Warehouse Northwind en PostgreSQL (hechos: Sales; dimensiones: Date, Product, Category, Customer, Supplier, Employee, Shipper, Territories, City, State, Country, Continent). Activar SIEMPRE ante consultas puntuales o análisis OLAP, KPIs (ventas, ticket promedio, descuentos, fletes, entregas, ABC) y gráficos sobre Northwind."
+description: "Consulta y analiza el Data Warehouse Northwind en PostgreSQL. Activar SIEMPRE ante consultas puntuales, pedidos de graficos, pedidos de reportes o análisis OLAP, KPIs (ventas, ticket promedio, descuentos, fletes, entregas, ABC)"
 metadata:
   course-version: "1.0.0"
   course-activation: "northwind|cuánto|cuántos|cuál|qué|listar|mostrar|producto|categoría|precio|orden|pedido|cliente|empleado|proveedor|envío|flete|ciudad|país|continente|ventas|facturación|analizar|kpi|abc|pareto|ticket promedio|evolución|ranking|top|graficar|gráfico"

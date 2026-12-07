@@ -947,53 +947,94 @@ ReportBlockType = Literal["parrafo", "conclusion", "grafico", "tabla"]
 
 class ReportBlock(BaseModel):
     type: ReportBlockType = Field(
-        description="Tipo de bloque: 'parrafo', 'conclusion', 'grafico' o 'tabla'."
+        description=(
+            "Tipo de sección a renderizar"
+        )
+    )
+    heading: str | None = Field(
+        default=None,
+        description="Título o encabezado de esta sección",
     )
     content: str = Field(
         min_length=1,
         description=(
-            "Texto del párrafo/conclusión, 'chart_id' si type='grafico', "
-            "o 'dataset_id' si type='tabla'."
+            "Contenido real del bloque según 'type': "
+            "- Si type='parrafo' o 'conclusion': redactá aquí el texto completo del análisis o conclusión. "
+            "- Si type='grafico': pasá únicamente el 'chart_id' devuelto por create_plotly_chart_tool "
+            "- Si type='tabla': pasá únicamente el 'dataset_id' devuelto por execute_query_tool "
         ),
-    )
-    heading: str | None = Field(
-        default=None,
-        description="Subtítulo opcional para encabezar este bloque.",
     )
     description: str | None = Field(
         default=None,
         description=(
-            "Descripción o interpretación que se muestra debajo del gráfico (obligatoria si type='grafico') "
-            "o de una tabla."
+            "Texto explicativo que se muestra debajo del gráfico o tabla. "
+            "OBLIGATORIO cuando type='grafico'."
         ),
     )
 
     @model_validator(mode="after")
     def validate_block_requirements(self) -> Self:
-        if self.type == "grafico" and (not self.description or not self.description.strip()):
+        clean_content = self.content.strip()
+
+        if self.type in {"parrafo", "conclusion"}:
+            forbidden_placeholders = {
+                "parrafo",
+                "párrafo",
+                "conclusion",
+                "conclusión",
+                "texto",
+                "contenido",
+                "content",
+            }
+            if clean_content.lower() in forbidden_placeholders or len(clean_content) < 15:
+                raise ValueError(
+                    f"Para type='{self.type}', 'content' debe contener el texto real desarrollado "
+                    f"(al menos 15 caracteres), no el nombre del tipo ('{clean_content}')."
+                )
+
+        if self.type == "grafico":
+            if not clean_content.startswith("chart_"):
+                raise ValueError(
+                    f"Para type='grafico', 'content' debe ser un 'chart_id' válido (ej: 'chart_a1b2c3d4'), "
+                    f"se recibió '{clean_content}'."
+                )
+            if not self.description or not self.description.strip():
+                raise ValueError(
+                    "Para type='grafico', el campo 'description' es obligatorio y debe explicar el gráfico."
+                )
+
+        if self.type == "tabla" and not clean_content.startswith("ds_"):
             raise ValueError(
-                "Los bloques de tipo 'grafico' requieren el campo 'description' con la explicación debajo del gráfico."
+                f"Para type='tabla', 'content' debe ser un 'dataset_id' válido (ej: 'ds_1234abcd'), "
+                f"se recibió '{clean_content}'."
             )
+
         return self
 
 
 class GenerateHtmlReportSchema(BaseModel):
     title: str = Field(
         min_length=1,
-        description="Título principal del reporte.",
+        description="Título principal del reporte HTML.",
     )
     blocks: list[ReportBlock] = Field(
         min_length=1,
-        description="Lista ordenada de bloques que componen el reporte.",
+        description=(
+            "Lista ordenada de bloques. Ejemplo de estructura: "
+            "[{'type': 'parrafo', 'heading': 'Resumen', 'content': 'Las ventas crecieron 12%...'}, "
+            "{'type': 'grafico', 'heading': 'Tendencia', 'content': 'chart_1234abcd', 'description': 'El gráfico muestra...'}, "
+            "{'type': 'tabla', 'heading': 'Detalle', 'content': 'ds_1234abcd'}, "
+            "{'type': 'conclusion', 'heading': 'Conclusión', 'content': 'Se recomienda priorizar...'}]"
+        ),
     )
     file_name: str | None = Field(
         default=None,
-        description="Nombre opcional del archivo sin extensión.",
+        description="Nombre opcional del archivo .html sin extensión.",
     )
     max_table_rows: int = Field(
         default=50,
         ge=1,
-        le=500,
+        le=30,
         description="Cantidad máxima de filas a renderizar en bloques de tipo 'tabla'.",
     )
 
