@@ -2,12 +2,12 @@
 name: northwind-dw-analytics
 description: "Consulta y analiza el Data Warehouse Northwind en PostgreSQL. Activar SIEMPRE ante consultas puntuales, pedidos de graficos, pedidos de reportes o análisis OLAP, KPIs (ventas, ticket promedio, descuentos, fletes, entregas, ABC)"
 metadata:
-  course-version: "1.0.0"
-  course-activation: "northwind|cuánto|cuántos|cuál|qué|listar|mostrar|producto|categoría|precio|orden|pedido|cliente|empleado|proveedor|envío|flete|ciudad|país|continente|ventas|facturación|analizar|kpi|abc|pareto|ticket promedio|evolución|ranking|top|graficar|gráfico"
+  course-version: "1.1.0"
+  course-activation: "northwind|cuánto|cuántos|cuál|qué|listar|mostrar|producto|categoría|precio|orden|pedido|cliente|empleado|proveedor|envío|flete|ciudad|país|continente|ventas|facturación|analizar|kpi|abc|pareto|ticket promedio|evolución|ranking|top|graficar|gráfico|reporte|informe|excel|exportar|descargar"
   course-negative-signals: "INSERT|UPDATE|DELETE|DROP|ALTER|crear tabla|borrar datos|saludo|hola|clima|receta"
-  course-tool-hints: "execute_query_tool|summarize_dataframe_tool|create_plotly_chart_tool"
-  course-resources: "references/kpi-definitions.md|references/kpi-sql-examples.md|references/chart-selection-guide.md|assets/executive-report-template.md"
-  course-tags: "northwind|postgresql|data-warehouse|olap|snowflake|analytics|kpi|plotly"
+  course-tool-hints: "execute_query_tool|summarize_dataframe_tool|create_plotly_chart_tool|export_excel_tool|generate_html_report_tool"
+  course-resources: "references/kpi-definitions.md|references/kpi-sql-examples.md|references/chart-selection-guide.md|references/report-workflow-example.md|assets/executive-report-template.md"
+  course-tags: "northwind|postgresql|data-warehouse|olap|snowflake|analytics|kpi|plotly|excel|html-report"
 ---
 
 # Flujo de trabajo Analítico
@@ -19,32 +19,31 @@ Usá las herramientas y recursos según lo que necesite la consulta del usuario:
 1. Memoria: Si el usuario expresa una preferencia, regla de negocio, definición de KPI o corrección, consultá recall_memory_tool y actualizala con supersede_memory_tool (o guardala con save_memory_tool si es nueva).
 2. Análisis del requerimiento: Analizá la consulta del usuario y descomponela en dimensiones y hechos para responder.
 3. Definición de métricas y KPIs: Cuando el usuario pregunte cómo se define o pida calcular métricas de negocio (ventas, facturación bruta/neta, unidades, descuentos, ticket promedio, unidades por orden, frecuencia de compra, tasa de recompra, participación/mix, crecimiento, fletes, lead time, entregas a tiempo, ABC/Pareto, discontinuados o penetración por población), consultá antes references/kpi-definitions.md con load_skill_reference_tool (y references/kpi-sql-examples.md si necesitás ejemplos con CTEs o funciones ventana).
-4. Consulta SQL: Diseñá la consulta SQL usando el esquema de esta skill (y las fórmulas de kpi-definitions.md si aplica) y ejecutala con execute_query_tool.
+4. Consulta SQL: Diseñá la consulta SQL usando el esquema de esta skill (y las fórmulas de kpi-definitions.md si aplica) y ejecutala con execute_query_tool. Si el reporte abarca múltiples ejes o dimensiones independientes, ejecutá una consulta SQL separada por cada eje.
 5. Inspección de volumen: Solo si execute_query_tool devuelve metadata_only, usá summarize_dataframe_tool para explorar el dataset en memoria.
 6. Visualización: Si el usuario solicita un gráfico, consultá antes references/chart-selection-guide.md con load_skill_reference_tool y generalo con create_plotly_chart_tool usando el dataset_id obtenido.
-7. Exportación a Excel: Si el usuario pide descargar, exportar o guardar los datos, usá export_excel_tool pasando el dataset_id correspondiente e informá la ruta del archivo .xlsx generado.
-8. Reporte HTML: Si el usuario pide generar, armar o exportar un informe o reporte, usá generate_html_report_tool y usa el recurso assets/executive-report-template.md como guia para armar los bloques de contenido.
-
+7. Exportación de datos: Si el usuario pide descargar, exportar o guardar los datos, usá export_excel_tool pasando el dataset_id correspondiente e informá la ruta del archivo .xlsx generado.
+8. Reporte: Si el usuario pide generar, armar o exportar un informe o reporte, consultá primero assets/executive-report-template.md y references/report-workflow-example.md con load_skill_reference_tool para tomar su secuencia de consultas, gráficos y bloques como guía, y luego ejecutá generate_html_report_tool.
 
 ## Reglas
 
+- Ejecutá las herramientas de inmediato en el mismo turno sin pedir confirmación previa al usuario.
 - Antes de definir o calcular un KPI, verificá su fórmula, granularidad y dimensiones permitidas en references/kpi-definitions.md.
+- Antes de armar un reporte HTML multidimensional, leé assets/executive-report-template.md y references/report-workflow-example.md con load_skill_reference_tool.
 - Revisá el esquema y las reglas dimensionales de esta skill antes de escribir SQL.
 - No uses comillas dobles ni simples para nombrar tablas o columnas en las consultas SQL.
-- Prohibido mostrar código SQL, consultas o menciones a dataset_id en la respuesta final bajo ninguna circunstancia.
+- Prohibido mostrar código SQL, consultas o menciones a dataset_id / chart_id en la respuesta final bajo ninguna circunstancia.
 - Respetá siempre las reglas, preferencias y definiciones recuperadas de la memoria.
 
 ## Ejemplo
 
-Si el usuario pide la evolución de ventas (facturación neta) y ticket promedio por mes, un gráfico, un reporte HTML y descargar los datos:
+Si el usuario pide un reporte de ventas por múltiples dimensiones (por ejemplo: mes a mes, por categoría de producto y por países de venta) con gráficos:
 1. Llamá a recall_memory_tool para verificar reglas o preferencias previas.
-2. Descomponé el requerimiento en hechos (SalesAmount, OrderNo) y dimensiones (Date: mes y año).
-3. Llamá a load_skill_reference_tool con relative_path="references/kpi-definitions.md" para verificar las fórmulas y granularidades de facturacion_neta y ticket_promedio_orden.
-4. Ejecutá con execute_query_tool la consulta SQL agrupando por mes y año según el esquema incluido abajo (si devuelve metadata_only, inspeccionalo con summarize_dataframe_tool).
-5. Llamá a load_skill_reference_tool con relative_path="references/chart-selection-guide.md" y generá el gráfico con create_plotly_chart_tool usando el dataset_id de la consulta.
-6. Llamá a export_excel_tool con ese dataset_id para generar el archivo .xlsx.
-7. Llamá a load_skill_reference_tool con relative_path="assets/executive-report-template.md" para usar su estructura como guía, y ejecutá generate_html_report_tool combinando bloques de tipo "parrafo", "grafico" (con chart_id y description), "tabla" (con dataset_id) y "conclusion".
-8. Redactá la respuesta final al usuario presentando brevemente los hallazgos clave y las rutas de los archivos generados, sin mencionar SQL ni IDs internos.
+2. Llamá a load_skill_reference_tool con relative_path="assets/executive-report-template.md", relative_path="references/chart-selection-guide.md" y relative_path="references/report-workflow-example.md" para seguir la secuencia completa de ejecución y armado de bloques.
+3. Ejecutá con execute_query_tool una consulta SQL independiente por cada eje de análisis según el esquema incluido abajo (si alguna devuelve metadata_only, inspeccionala con summarize_dataframe_tool).
+4. Generá cada visualización con create_plotly_chart_tool usando el dataset_id de su consulta correspondiente.
+5. Ejecutá generate_html_report_tool combinando bloques de tipo "parrafo", "grafico" (con chart_id en content y explicación resumida en description), "tabla" (opcional con dataset_id) y "conclusion" (con diagnóstico y acciones sugeridas).
+6. Redactá la respuesta final al usuario presentando brevemente los hallazgos clave, acciones sugeridas y la ruta del archivo generado, sin mencionar SQL ni IDs internos.
 
 ## Ventanas de Tiempo y Fechas Relativas
 
@@ -188,4 +187,3 @@ CREATE TABLE sales(
  SalesAmount real NOT NULL, -- Monto total de la venta (Métrica)
  Freight real NOT NULL -- Costo de flete
 );
-```
