@@ -4,6 +4,7 @@ from contextlib import contextmanager
 import copy
 import json
 from pathlib import Path
+import re
 import time
 from typing import Any, Callable, Literal
 import uuid
@@ -30,6 +31,8 @@ from src.agent.skills.skills import SkillLoader
 from src.agent.tools.tools import (
     CreateChartSchema,
     ExecutionContext,
+    ExportExcelSchema,
+    GenerateHtmlReportSchema,
     HitlRequiredError,
     LoadResourceSchema,
     LoadSkillSchema,
@@ -45,6 +48,8 @@ from src.agent.tools.tools import (
     ToolResult,
     create_plotly_chart_tool,
     execute_query_tool,
+    export_excel_tool,
+    generate_html_report_tool,
     inspect_query_plan,
     load_skill_instructions_tool,
     load_skill_reference_tool,
@@ -66,6 +71,19 @@ DEFAULT_CHECKPOINT_PATH = (
     Path(__file__).resolve().parent / "artifacts" / "hitl_checkpoints.json"
 )
 EXIT_COMMANDS = {"salir", "exit", "quit", "q", ":q"}
+
+SQL_LEAK_PATTERNS = [
+    re.compile(r"```sql\b", re.IGNORECASE),
+    re.compile(r"\bSELECT\b[\s\S]{1,400}?\bFROM\b", re.IGNORECASE),
+    re.compile(r"\bWITH\b\s+[a-zA-Z_][a-zA-Z0-9_]*\s+AS\s*\(", re.IGNORECASE),
+]
+
+
+def _contains_sql_leak(text: str) -> bool:
+    """Detecta si la respuesta final incluye código SQL o consultas SELECT ... FROM."""
+    if not text or not text.strip():
+        return False
+    return any(pattern.search(text) for pattern in SQL_LEAK_PATTERNS)
 
 
 class AgentDecision(BaseModel):
@@ -403,6 +421,7 @@ def agent_session(
     project_id: str = "",
     course_id: str = "",
     checkpoint_store: JsonCheckpointStore | None = None,
+    max_report_blocks: int | None = None,
 ):
     """Administrador de contexto que gestiona pools, permisos y detección de HITL pendiente."""
     ro_db_pool = None
@@ -425,6 +444,11 @@ def agent_session(
 
         store = checkpoint_store or JsonCheckpointStore(DEFAULT_CHECKPOINT_PATH)
         pending_run = store.find_pending_by_thread(resolved_session_id)
+        resolved_max_blocks = (
+            max_report_blocks
+            if max_report_blocks is not None
+            else getattr(settings, "report_max_blocks", None)
+        )
 
         context = ExecutionContext(
             user_id=user_id,
@@ -445,6 +469,7 @@ def agent_session(
             memory_store=memory_store,
             checkpoint_store=store,
             pending_hitl_run=pending_run,
+            max_report_blocks=resolved_max_blocks,
         )
         yield context
 
@@ -568,6 +593,7 @@ def run_basic_agent(
         context=context,
         policy=policy,
     )
+    sql_guard_retries = 0
 
     for step in range(1, max_steps + 1):
         log_agent_event("step", step=step)
@@ -617,6 +643,30 @@ def run_basic_agent(
 
         if decision.action == "final":
             final_text = decision.final_answer or ""
+
+            if _contains_sql_leak(final_text):
+                if sql_guard_retries < 2:
+                    sql_guard_retries += 1
+                    log_agent_event(
+                        "warn",
+                        message="Respuesta final bloqueada por contener SQL; solicitando reformulación.",
+                    )
+                    resolved_user_message = (
+                        f"{resolved_user_message}\n\n"
+                        "[INSTRUCCIÓN DEL SISTEMA]: Tu respuesta anterior incluyó código o consultas SQL. "
+                        "Está estrictamente prohibido mostrar consultas SQL o bloques ```sql``` al usuario. "
+                        "Reescribí la respuesta presentando únicamente los resultados, métricas, hallazgos "
+                        "y rutas de artefactos generados en lenguaje de negocio."
+                    )
+                    continue
+
+                final_text = re.sub(
+                    r"```sql[\s\S]*?```",
+                    "[Consulta SQL omitida por política de seguridad]",
+                    final_text,
+                    flags=re.IGNORECASE,
+                )
+
             log_agent_event("final", message=final_text)
             return {
                 "answer": final_text,
@@ -836,6 +886,7 @@ def run_chat_session(
     project_id: str = "northwind",
     session_id: str | None = None,
     checkpoint_store: JsonCheckpointStore | None = None,
+    max_report_blocks: int | None = None,
     max_steps: int = 20,
     max_seconds: float = 100000.0,
     max_tool_calls: int = 10,
@@ -852,6 +903,7 @@ def run_chat_session(
         project_id=project_id,
         session_id=session_id,
         checkpoint_store=checkpoint_store,
+        max_report_blocks=max_report_blocks,
     ) as context:
         conv = context.conversation
 
@@ -1024,6 +1076,42 @@ if __name__ == "__main__":
             retries=0,
             backoff_s=0.05,
             idempotent=False,
+        )
+    )
+
+    registry.register(
+        Tool(
+            name="export_excel_tool",
+            description=(
+                "Exporta un dataset en memoria ('dataset_id') a un archivo Excel descargable. "
+                "Usala cuando el usuario pida descargar, exportar o guardar los datos."
+            ),
+            kind="local_write",
+            fn=export_excel_tool,
+            args_model=ExportExcelSchema,
+            timeout_s=30000,
+            retries=0,
+            backoff_s=0.05,
+            idempotent=True,
+        )
+    )
+
+    registry.register(
+        Tool(
+            name="generate_html_report_tool",
+            description=(
+                "Genera un reporte ejecutivo a partir de un título "
+                "y una lista ordenada de bloques con 'type' ('parrafo', 'conclusion', 'grafico', 'tabla') y 'content' "
+                "(texto, 'chart_id' o 'dataset_id'). Los bloques de tipo 'grafico' requieren obligatoriamente 'description'. "
+                "Usala cuando el usuario pida generar, armar o exportar un informe o reporte."
+            ),
+            kind="local_write",
+            fn=generate_html_report_tool,
+            args_model=GenerateHtmlReportSchema,
+            timeout_s=30000,
+            retries=0,
+            backoff_s=0.05,
+            idempotent=True,
         )
     )
 

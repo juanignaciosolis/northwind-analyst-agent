@@ -1,19 +1,20 @@
 # Guía de Gráficos (create_plotly_chart_tool)
 
-Usar exclusivamente estos literales en chart_type:
+Reglas:
+- Tiempo en eje X: pasá una única columna temporal unificada en dimensions[0] (ej. fecha, año o '2025-03'). Nunca pases año y mes por separado.
+- Métricas en eje Y: usá solo columnas numéricas en metrics.
+- Series de color: pasá una segunda dimensión en dimensions[1] para mostrar todas las categorías en simultáneo con leyenda.
+- Filtro interactivo: usá filter_column únicamente cuando el usuario pida filtrar o un selector interactivo. Esto genera una lista desplegable que filtra todo el gráfico por categoría (con opción Todos).
+- Orden en horizontal bar: ordená de menor a mayor (ASC) para que el valor más alto quede arriba.
 
-- Participación sobre total (<= 5 categorías, 1 métrica): "pie chart" | dimensions=[cat], metrics=[val]
-- Evolución temporal (1 serie continua): "lineas" | dimensions=[tiempo], metrics=[val]
-- Evolución temporal (<= 5 categorías o varias métricas sin apilar): "multilineas" | dimensions=[tiempo, cat], metrics=[val] o metrics=[m1, m2]
-- Evolución temporal acumulada bajo curva (1 serie): "area char" | dimensions=[tiempo], metrics=[val]
-- Evolución temporal acumulada (múltiples series): "multiareachart" | dimensions=[tiempo, cat], metrics=[val] o metrics=[m1, m2]
-- Evolución temporal de varias categorías mostrando composición del total: "column stacker bar" | dimensions=[tiempo, cat], metrics=[val] o metrics=[m1, m2]
-- Categorías ordinales sin temporalidad ( rangos, ABC): "column bar" | dimensions=[cat], metrics=[val]
-- Muchas categorías nominales (> 5, rankings/top) o etiquetas largas: "horizontal bar" | dimensions=[cat], metrics=[val] (ordenar SQL ASC para mayor arriba)
-- Muchas categorías nominales desglosadas por segmento: "horizontal stacker bar" | dimensions=[cat, subcat], metrics=[val]
-
-## Gráficos de Evolución y Comparación Temporal
-Para cualquier gráfico que represente tiempo (líneas, áreas o barras temporales):
-- Eje X (tiempo): Pasá una sola columna temporal ya unificada (ej. fecha exacta, año, o `'Año-Mes'` como `'2025-03'`). Nunca pases mes y año como columnas separadas.
-- Eje Y (métrica): Pasá únicamente la(s) métrica(s) numérica(s) a medir (ej. ventas, cantidad, margen).
-- Color / Leyenda (opcional): Si desglosás por categoría (ej. país, producto, canal), pasá esa dimensión nominal como serie/color.
+Selección de chart_type (usar literal exacto):
+- Evolución temporal, 1 serie: "lineas" | dimensions=[tiempo], metrics=[val]
+- Evolución temporal, 2 a 3 categorías: "multilineas" | dimensions=[tiempo, cat], metrics=[val]
+- Evolución temporal, varias métricas sin categoría: "multilineas" | dimensions=[tiempo], metrics=[m1, m2]
+- Evolución temporal, más de 3 categorías o composición del total: "column stacker bar" | dimensions=[tiempo, cat], metrics=[val]
+- Evolución temporal acumulada bajo curva, 1 serie: "area char" | dimensions=[tiempo], metrics=[val]
+- Evolución temporal acumulada, hasta 3 categorías: "multiareachart" | dimensions=[tiempo, cat], metrics=[val]
+- Participación sobre total sin tiempo, hasta 5 categorías: "pie chart" | dimensions=[cat], metrics=[val]
+- Categorías ordinales o rangos sin tiempo (ej. ABC): "column bar" | dimensions=[cat], metrics=[val]
+- Rankings, etiquetas largas o más de 5 categorías nominales: "horizontal bar" | dimensions=[cat], metrics=[val]
+- Más de 5 categorías nominales desglosadas por subcategoría: "horizontal stacker bar" | dimensions=[cat, subcat], metrics=[val]

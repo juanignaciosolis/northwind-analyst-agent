@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout
+from datetime import datetime
 from pathlib import Path
 from time import perf_counter, sleep
 from typing import Any, Callable, Literal
+import base64
+import html
 import inspect
 import json
 import re
@@ -29,6 +32,86 @@ from src.agent.skills.skills import SkillLoader
 from src.settings import settings
 from src.utils.database import create_db_pool, inspect_db_pool_permissions
 
+
+# =============================================================================
+# 1. CONFIGURACIÓN DE RUTAS, RECURSOS Y LÍMITES
+# =============================================================================
+
+DEFAULT_ARTIFACTS_DIR = Path(__file__).resolve().parent.parent / "artifacts"
+DEFAULT_REPORT_LOGO_PATH = (
+    Path(__file__).resolve().parent.parent
+    / "skills"
+    / "northwind-dw-analytics"
+    / "assets"
+    / "northwind-logo.png"
+)
+DEFAULT_MAX_REPORT_BLOCKS = 6
+
+
+def _get_artifacts_dir() -> Path:
+    configured = getattr(settings, "artifacts_dir", None)
+    path = Path(configured) if configured else DEFAULT_ARTIFACTS_DIR
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _get_charts_dir() -> Path:
+    configured = getattr(settings, "charts_dir", None)
+    path = Path(configured) if configured else _get_artifacts_dir()
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _get_report_logo_data_uri() -> str | None:
+    configured = getattr(settings, "report_logo_path", None)
+    logo_path = Path(configured) if configured else DEFAULT_REPORT_LOGO_PATH
+
+    if logo_path.is_dir():
+        image_exts = {".png", ".jpg", ".jpeg", ".svg", ".webp"}
+        named_match = next(
+            (
+                p
+                for p in sorted(logo_path.iterdir())
+                if p.is_file()
+                and p.suffix.lower() in image_exts
+                and any(tag in p.stem.lower() for tag in ("logo", "northwind"))
+            ),
+            None,
+        )
+        logo_path = named_match or (logo_path / "northwind-logo.png")
+
+    if not logo_path.exists() or not logo_path.is_file():
+        return None
+
+    mime_by_ext = {
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".svg": "image/svg+xml",
+        ".webp": "image/webp",
+    }
+    mime_type = mime_by_ext.get(logo_path.suffix.lower(), "image/png")
+    encoded = base64.b64encode(logo_path.read_bytes()).decode("ascii")
+    return f"data:{mime_type};base64,{encoded}"
+
+
+def _get_max_report_blocks(context: ExecutionContext | None = None) -> int:
+    if context is not None and getattr(context, "max_report_blocks", None) is not None:
+        return int(context.max_report_blocks)
+    configured = getattr(settings, "report_max_blocks", None)
+    return int(configured) if configured is not None else DEFAULT_MAX_REPORT_BLOCKS
+
+
+def _sanitize_filename(raw_name: str | None, fallback: str) -> str:
+    if not raw_name or not raw_name.strip():
+        return fallback
+    cleaned = re.sub(r"[^a-zA-Z0-9_-]+", "_", raw_name.strip()).strip("_")
+    return cleaned or fallback
+
+
+# =============================================================================
+# 2. CONSTANTES Y SEGURIDAD SQL
+# =============================================================================
 
 ToolKind = Literal[
     "read",
@@ -190,6 +273,10 @@ def inspect_query_plan(
     }
 
 
+# =============================================================================
+# 3. CORE DEL RUNTIME (CONTEXTO, TOOL, POLICY, REGISTRY)
+# =============================================================================
+
 class ExecutionContext(BaseModel):
     """Contexto confiable construido por la aplicación."""
 
@@ -225,6 +312,9 @@ class ExecutionContext(BaseModel):
     memory_store: PostgresMemoryStore | None = Field(default=None, exclude=True)
     project_id: str = ""
     course_id: str = ""
+
+    # Límite de bloques del reporte definido por la aplicación
+    max_report_blocks: int | None = Field(default=None, ge=1)
 
 
 class ToolCall(BaseModel):
@@ -740,6 +830,10 @@ class ToolRegistry:
         )
 
 
+# =============================================================================
+# 4. SCHEMAS DE ARGUMENTOS (PYDANTIC)
+# =============================================================================
+
 class QuerySchema(BaseModel):
     query: str = Field(
         description="Consulta SQL de solo lectura a ejecutar contra la base de datos."
@@ -831,6 +925,161 @@ class CreateChartSchema(BaseModel):
     )
 
 
+class ExportExcelSchema(BaseModel):
+    dataset_id: str | None = Field(
+        default=None,
+        description="ID del dataset en memoria a exportar. Si se omite, toma el último generado.",
+    )
+    file_name: str | None = Field(
+        default=None,
+        description="Nombre opcional del archivo Excel sin extensión .",
+    )
+    sheet_name: str = Field(
+        default="Datos",
+        min_length=1,
+        max_length=31,
+        description="Nombre de la hoja dentro del libro Excel (máximo 31 caracteres).",
+    )
+
+
+ReportBlockType = Literal["parrafo", "conclusion", "grafico", "tabla"]
+
+
+class ReportBlock(BaseModel):
+    type: ReportBlockType = Field(
+        description="Tipo de bloque: 'parrafo', 'conclusion', 'grafico' o 'tabla'."
+    )
+    content: str = Field(
+        min_length=1,
+        description=(
+            "Texto del párrafo/conclusión, 'chart_id' si type='grafico', "
+            "o 'dataset_id' si type='tabla'."
+        ),
+    )
+    heading: str | None = Field(
+        default=None,
+        description="Subtítulo opcional para encabezar este bloque.",
+    )
+    description: str | None = Field(
+        default=None,
+        description=(
+            "Descripción o interpretación que se muestra debajo del gráfico (obligatoria si type='grafico') "
+            "o de una tabla."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def validate_block_requirements(self) -> Self:
+        if self.type == "grafico" and (not self.description or not self.description.strip()):
+            raise ValueError(
+                "Los bloques de tipo 'grafico' requieren el campo 'description' con la explicación debajo del gráfico."
+            )
+        return self
+
+
+class GenerateHtmlReportSchema(BaseModel):
+    title: str = Field(
+        min_length=1,
+        description="Título principal del reporte.",
+    )
+    blocks: list[ReportBlock] = Field(
+        min_length=1,
+        description="Lista ordenada de bloques que componen el reporte.",
+    )
+    file_name: str | None = Field(
+        default=None,
+        description="Nombre opcional del archivo sin extensión.",
+    )
+    max_table_rows: int = Field(
+        default=50,
+        ge=1,
+        le=500,
+        description="Cantidad máxima de filas a renderizar en bloques de tipo 'tabla'.",
+    )
+
+
+class LoadSkillSchema(BaseModel):
+    skill_name: str = Field(
+        ...,
+        description="Nombre exacto de la skill a cargar (ej: 'northwind-dw-analytics').",
+    )
+    reason: str = Field(
+        ...,
+        min_length=10,
+        max_length=150,
+        description="Breve explicación de por qué se requiere cargar esta skill en este momento del flujo.",
+    )
+
+
+class LoadResourceSchema(BaseModel):
+    skill_name: str = Field(
+        ...,
+        description="Nombre exacto de la skill dueña del recurso.",
+    )
+    relative_path: str = Field(
+        ...,
+        description="Ruta relativa del recurso dentro de la skill (ej: 'references/kpi-definitions.md').",
+    )
+    reason: str = Field(
+        ...,
+        min_length=10,
+        max_length=150,
+        description="Breve explicación de por qué se necesita leer este recurso de referencia en este paso.",
+    )
+
+
+MemoryKind = Literal[
+    "user_preference",
+    "business_rule",
+    "user_correction",
+    "kpi_definition",
+    "analysis_pattern",
+]
+
+
+class RecallMemoryArgs(BaseModel):
+    query: str | None = Field(
+        default=None,
+        description="Texto o palabra clave para buscar en `key` o en el contenido de memoria.",
+    )
+    kinds: list[MemoryKind] | None = Field(
+        default=None,
+        description=(
+            "Lista opcional de tipos a filtrar: user_preference, business_rule, "
+            "user_correction, kpi_definition, analysis_pattern."
+        ),
+    )
+    limit: int = Field(default=5, ge=1, le=20)
+
+
+class SaveMemoryArgs(BaseModel):
+    kind: MemoryKind = Field(...)
+    key: str = Field(..., min_length=1)
+    value: Any = Field(...)
+    source: str = Field(default="user_explicit")
+    confirmed: bool = Field(default=True)
+    durable: bool = Field(default=True)
+    confidence: float = Field(default=1.0, ge=0.0, le=1.0)
+    priority: int = Field(default=5, ge=1, le=10)
+    allow_duplicate_key: bool = Field(default=False)
+
+
+class SupersedeMemoryArgs(BaseModel):
+    old_memory_id: str = Field(..., min_length=1)
+    kind: MemoryKind = Field(...)
+    key: str = Field(..., min_length=1)
+    value: Any = Field(...)
+    source: str = Field(default="user_correction")
+    confirmed: bool = Field(default=True)
+    durable: bool = Field(default=True)
+    confidence: float = Field(default=1.0, ge=0.0, le=1.0)
+    priority: int = Field(default=5, ge=1, le=10)
+
+
+# =============================================================================
+# 5. TOOLS ANALÍTICAS Y DE VISUALIZACIÓN
+# =============================================================================
+
 def execute_query_tool(
     args: QuerySchema | dict[str, Any], context: ExecutionContext | None = None
 ) -> ToolResult:
@@ -849,6 +1098,7 @@ def execute_query_tool(
             with conn.transaction():
                 with conn.cursor() as cur:
                     cur.execute("SET TRANSACTION READ ONLY;")
+                    cur.execute("SELECT set_config('statement_timeout', '5000', true);")
                     cur.execute(query)
                     filas = cur.fetchall()
                     columnas = [desc[0] for desc in cur.description]
@@ -1261,21 +1511,19 @@ def create_plotly_chart_tool(
             ),
         )
 
-        artifacts_dir = Path(__file__).resolve().parent.parent / "artifacts"
-        artifacts_dir.mkdir(parents=True, exist_ok=True)
-
+        charts_dir = _get_charts_dir()
         chart_id = f"chart_{uuid.uuid4().hex[:8]}"
-        file_path = artifacts_dir / f"{chart_id}.html"
-        fig.write_html(str(file_path), include_plotlyjs="cdn")
+        html_path = charts_dir / f"{chart_id}.html"
+        fig.write_html(str(html_path), include_plotlyjs="cdn")
 
         response_payload = {
             "status": "success",
             "chart_id": chart_id,
             "chart_type": args.chart_type,
-            "artifact_path": str(file_path),
+            "artifact_path": str(html_path),
             "filter_applied": bool(args.filter_column),
             "message": (
-                f"Gráfico generado exitosamente en '{file_path}' "
+                f"Gráfico generado exitosamente en '{html_path}' "
                 f"con selector interactivo y tooltips dinámicos."
             ),
         }
@@ -1285,7 +1533,7 @@ def create_plotly_chart_tool(
             content=json.dumps(response_payload),
             metadata={
                 "chart_id": chart_id,
-                "file_path": str(file_path),
+                "file_path": str(html_path),
                 "dataset_id": args.dataset_id,
                 "has_filter": bool(args.filter_column),
                 "name": "create_plotly_chart_tool",
@@ -1300,35 +1548,474 @@ def create_plotly_chart_tool(
         )
 
 
-class LoadSkillSchema(BaseModel):
-    skill_name: str = Field(
-        ...,
-        description="Nombre exacto de la skill a cargar (ej: 'northwind-analytics').",
+# =============================================================================
+# 6. TOOLS DE EXPORTACIÓN Y REPORTES
+# =============================================================================
+
+def export_excel_tool(
+    args: ExportExcelSchema | dict[str, Any], context: ExecutionContext | None = None
+) -> ToolResult:
+    """Exporta un dataset guardado en memoria a un archivo Excel (.xlsx)."""
+    params = ExportExcelSchema.model_validate(args)
+
+    if context is None or not hasattr(context, "store"):
+        return ToolResult(
+            ok=False,
+            content="Error: No existe un contexto de ejecución activo.",
+            metadata={"error_type": "NoContextAvailable", "name": "export_excel_tool"},
+        )
+
+    df = context.store.get(dataset_id=params.dataset_id, session_id=context.session_id)
+    if df is None:
+        session_ids = list(
+            getattr(context.store, "_storage", {}).get(context.session_id, {}).keys()
+        )
+        return ToolResult(
+            ok=False,
+            content=(
+                f"Dataset '{params.dataset_id}' no encontrado en la sesión '{context.session_id}'. "
+                f"IDs disponibles: {session_ids}"
+            ),
+            metadata={"error_type": "DatasetNotFound", "name": "export_excel_tool"},
+        )
+
+    try:
+        artifacts_dir = _get_artifacts_dir()
+        excel_id = f"excel_{uuid.uuid4().hex[:8]}"
+        safe_stem = _sanitize_filename(params.file_name, excel_id)
+        file_path = artifacts_dir / f"{safe_stem}.xlsx"
+
+        with pd.ExcelWriter(file_path, engine="openpyxl") as writer:
+            df.to_excel(writer, index=False, sheet_name=params.sheet_name)
+            worksheet = writer.sheets[params.sheet_name]
+            for idx, col in enumerate(df.columns, start=1):
+                col_values = df[col].astype(str).tolist() if not df.empty else []
+                max_len = max([len(str(col)), *(len(v) for v in col_values)])
+                col_letter = worksheet.cell(row=1, column=idx).column_letter
+                worksheet.column_dimensions[col_letter].width = min(max_len + 4, 50)
+
+        payload = {
+            "status": "success",
+            "excel_id": excel_id,
+            "dataset_id": params.dataset_id,
+            "rows_exported": len(df),
+            "columns": list(df.columns),
+            "artifact_path": str(file_path),
+            "message": f"Archivo Excel generado exitosamente en '{file_path}' ({len(df)} filas).",
+        }
+        return ToolResult(
+            ok=True,
+            content=json.dumps(payload, ensure_ascii=False),
+            metadata={
+                "excel_id": excel_id,
+                "file_path": str(file_path),
+                "dataset_id": params.dataset_id,
+                "rows_exported": len(df),
+                "name": "export_excel_tool",
+            },
+        )
+    except Exception as exc:
+        return ToolResult(
+            ok=False,
+            content=f"Error al exportar el dataset a Excel: {exc}",
+            metadata={"error_type": type(exc).__name__, "name": "export_excel_tool"},
+        )
+
+
+def _df_to_html_table(df: pd.DataFrame) -> str:
+    """Formatea un DataFrame como tabla HTML limpia y escapada."""
+    headers_html = "".join(
+        f"<th>{html.escape(str(col))}</th>" for col in df.columns
     )
-    reason: str = Field(
-        ...,
-        min_length=10,
-        max_length=150,
-        description="Breve explicación de por qué se requiere cargar esta skill en este momento del flujo.",
+    rows_html: list[str] = []
+
+    for row in df.itertuples(index=False, name=None):
+        cells_html: list[str] = []
+        for val in row:
+            if pd.isna(val):
+                cells_html.append("<td></td>")
+            elif isinstance(val, (int, float)) and not isinstance(val, bool):
+                formatted = f"{val:,.2f}" if isinstance(val, float) else f"{val:,}"
+                cells_html.append(f'<td class="num">{html.escape(formatted)}</td>')
+            else:
+                cells_html.append(f"<td>{html.escape(str(val))}</td>")
+        rows_html.append(f"<tr>{''.join(cells_html)}</tr>")
+
+    return (
+        '<div class="table-wrapper">'
+        "<table>"
+        f"<thead><tr>{headers_html}</tr></thead>"
+        f"<tbody>{''.join(rows_html)}</tbody>"
+        "</table>"
+        "</div>"
     )
 
 
-class LoadResourceSchema(BaseModel):
-    skill_name: str = Field(
-        ...,
-        description="Nombre exacto de la skill dueña del recurso.",
-    )
-    relative_path: str = Field(
-        ...,
-        description="Ruta relativa del recurso dentro de la skill (ej: 'references/dw-star-schema.md').",
-    )
-    reason: str = Field(
-        ...,
-        min_length=10,
-        max_length=150,
-        description="Breve explicación de por qué se necesita leer este recurso de referencia en este paso.",
+def _text_to_html_paragraphs(text: str) -> str:
+    paragraphs = [p.strip() for p in text.strip().split("\n\n") if p.strip()]
+    return "\n".join(
+        f"<p>{html.escape(p).replace(chr(10), '<br>')}</p>" for p in paragraphs
     )
 
+
+def _extract_plotly_body(chart_html_path: Path) -> str:
+    """Extrae el contenido de <body> de un HTML de Plotly para incrustarlo de forma nativa."""
+    raw_html = chart_html_path.read_text(encoding="utf-8")
+    match = re.search(r"<body[^>]*>([\s\S]*?)</body>", raw_html, flags=re.IGNORECASE)
+    if match:
+        return match.group(1).strip()
+    return f'<iframe src="{html.escape(str(chart_html_path.resolve()))}" width="100%" height="520" style="border:none;"></iframe>'
+
+
+def generate_html_report_tool(
+    args: GenerateHtmlReportSchema | dict[str, Any],
+    context: ExecutionContext | None = None,
+) -> ToolResult:
+    """Construye un reporte autocontenido en HTML combinando texto, conclusiones, gráficos interactivos y tablas."""
+    params = GenerateHtmlReportSchema.model_validate(args)
+
+    if context is None or not hasattr(context, "store"):
+        return ToolResult(
+            ok=False,
+            content="Error: No existe un contexto de ejecución activo.",
+            metadata={"error_type": "NoContextAvailable", "name": "generate_html_report_tool"},
+        )
+
+    max_blocks = _get_max_report_blocks(context)
+    if len(params.blocks) > max_blocks:
+        return ToolResult(
+            ok=False,
+            content=(
+                f"Política de reporte: el informe contiene {len(params.blocks)} bloques, "
+                f"pero el máximo permitido por la aplicación es de {max_blocks} bloques. "
+                f"Resumí y consolidá el contenido en un máximo de {max_blocks} bloques "
+                f"(agrupando párrafos o priorizando los gráficos, tablas y conclusiones principales) "
+                f"y volvé a invocar `generate_html_report_tool`."
+            ),
+            metadata={
+                "error_type": "ReportMaxBlocksExceeded",
+                "max_blocks": max_blocks,
+                "received_blocks": len(params.blocks),
+                "name": "generate_html_report_tool",
+            },
+        )
+
+    artifacts_dir = _get_artifacts_dir()
+    charts_dir = _get_charts_dir()
+    generated_at = datetime.now().strftime("%Y-%m-%d %H:%M")
+    html_sections: list[str] = []
+
+    try:
+        for block in params.blocks:
+            block_content = block.content.strip()
+
+            if block.type == "parrafo":
+                heading_html = (
+                    f"<h2>{html.escape(block.heading.strip())}</h2>"
+                    if block.heading
+                    else ""
+                )
+                html_sections.append(
+                    f'<section class="report-block">{heading_html}{_text_to_html_paragraphs(block_content)}</section>'
+                )
+
+            elif block.type == "conclusion":
+                heading_text = block.heading.strip() if block.heading else "Conclusión"
+                html_sections.append(
+                    '<section class="report-block">'
+                    f"<h2>{html.escape(heading_text)}</h2>"
+                    f'<blockquote class="conclusion-box">{_text_to_html_paragraphs(block_content)}</blockquote>'
+                    "</section>"
+                )
+
+            elif block.type == "grafico":
+                chart_stem = block_content.removesuffix(".html")
+                chart_path = charts_dir / f"{chart_stem}.html"
+                if not chart_path.exists():
+                    available_charts = sorted(p.stem for p in charts_dir.glob("chart_*.html"))
+                    return ToolResult(
+                        ok=False,
+                        content=(
+                            f"Gráfico '{block_content}' no encontrado en '{charts_dir}'. "
+                            f"Gráficos disponibles: {available_charts}"
+                        ),
+                        metadata={
+                            "error_type": "ChartNotFound",
+                            "name": "generate_html_report_tool",
+                        },
+                    )
+
+                heading_text = (
+                    block.heading.strip()
+                    if block.heading
+                    else f"Visualización ({chart_stem})"
+                )
+                embedded_chart = _extract_plotly_body(chart_path)
+                desc_html = _text_to_html_paragraphs(block.description.strip())
+
+                html_sections.append(
+                    '<section class="report-block">'
+                    f"<h2>{html.escape(heading_text)}</h2>"
+                    f'<div class="chart-card">{embedded_chart}</div>'
+                    f'<div class="chart-description">{desc_html}</div>'
+                    "</section>"
+                )
+
+            elif block.type == "tabla":
+                df = context.store.get(
+                    dataset_id=block_content,
+                    session_id=context.session_id,
+                )
+                if df is None:
+                    session_ids = list(
+                        getattr(context.store, "_storage", {})
+                        .get(context.session_id, {})
+                        .keys()
+                    )
+                    return ToolResult(
+                        ok=False,
+                        content=(
+                            f"Dataset '{block_content}' no encontrado para la tabla. "
+                            f"IDs disponibles: {session_ids}"
+                        ),
+                        metadata={
+                            "error_type": "DatasetNotFound",
+                            "name": "generate_html_report_tool",
+                        },
+                    )
+
+                heading_html = (
+                    f"<h2>{html.escape(block.heading.strip())}</h2>"
+                    if block.heading
+                    else ""
+                )
+
+                if df.empty:
+                    table_body = '<p class="muted">Sin registros disponibles para mostrar.</p>'
+                else:
+                    total_rows = len(df)
+                    sliced_df = df.head(params.max_table_rows)
+                    table_body = _df_to_html_table(sliced_df)
+                    if total_rows > params.max_table_rows:
+                        table_body += (
+                            f'<p class="muted">Mostrando primeras {params.max_table_rows} '
+                            f"de {total_rows:,} filas.</p>"
+                        )
+
+                desc_html = (
+                    f'<div class="chart-description">{_text_to_html_paragraphs(block.description.strip())}</div>'
+                    if block.description and block.description.strip()
+                    else ""
+                )
+
+                html_sections.append(
+                    f'<section class="report-block">{heading_html}{table_body}{desc_html}</section>'
+                )
+
+        safe_title = html.escape(params.title.strip())
+        body_content = "\n".join(html_sections)
+        logo_data_uri = _get_report_logo_data_uri()
+        logo_html = (
+            f'<img src="{logo_data_uri}" alt="Northwind Logo" class="header-logo" />'
+            if logo_data_uri
+            else ""
+        )
+
+        full_html = f"""<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{safe_title}</title>
+  <style>
+    :root {{
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --text: #0f172a;
+      --muted: #64748b;
+      --border: #e2e8f0;
+      --accent: #1d4ed8;
+      --accent-soft: #eff6ff;
+    }}
+    * {{ box-sizing: border-box; }}
+    body {{
+      margin: 0;
+      padding: 32px 16px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background-color: var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+    }}
+    .container {{
+      max-width: 1020px;
+      margin: 0 auto;
+      background: var(--surface);
+      padding: 40px 48px;
+      border-radius: 12px;
+      box-shadow: 0 4px 20px rgba(15, 23, 42, 0.06);
+      border: 1px solid var(--border);
+    }}
+    header {{
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 24px;
+      border-bottom: 2px solid var(--border);
+      padding-bottom: 20px;
+      margin-bottom: 32px;
+    }}
+    .header-text {{
+      flex: 1;
+    }}
+    .header-logo {{
+      max-height: 82px;
+      width: auto;
+      object-fit: contain;
+      flex-shrink: 0;
+    }}
+    h1 {{
+      margin: 0 0 8px 0;
+      font-size: 1.9rem;
+      color: var(--text);
+    }}
+    .meta {{
+      margin: 0;
+      font-size: 0.9rem;
+      color: var(--muted);
+    }}
+    .report-block {{
+      margin-bottom: 32px;
+    }}
+    h2 {{
+      font-size: 1.25rem;
+      margin: 0 0 12px 0;
+      color: #1e293b;
+      border-left: 4px solid var(--accent);
+      padding-left: 10px;
+    }}
+    p {{
+      margin: 0 0 12px 0;
+    }}
+    .chart-card {{
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+      background: #ffffff;
+      overflow-x: auto;
+    }}
+    .chart-description {{
+      margin-top: 10px;
+      padding: 10px 14px;
+      background: #f8fafc;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      font-size: 0.94rem;
+      color: #334155;
+    }}
+    .chart-description p:last-child {{
+      margin-bottom: 0;
+    }}
+    .conclusion-box {{
+      margin: 0;
+      padding: 16px 20px;
+      background: var(--accent-soft);
+      border-left: 4px solid var(--accent);
+      border-radius: 0 8px 8px 0;
+      color: #1e3a8a;
+    }}
+    .conclusion-box p:last-child {{
+      margin-bottom: 0;
+    }}
+    .table-wrapper {{
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+    }}
+    table {{
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.92rem;
+    }}
+    th, td {{
+      padding: 10px 14px;
+      text-align: left;
+      border-bottom: 1px solid var(--border);
+    }}
+    th {{
+      background: #f1f5f9;
+      font-weight: 600;
+      color: #1e293b;
+    }}
+    tr:nth-child(even) td {{
+      background: #f8fafc;
+    }}
+    td.num {{
+      text-align: right;
+      font-variant-numeric: tabular-nums;
+    }}
+    .muted {{
+      color: var(--muted);
+      font-size: 0.88rem;
+      margin-top: 8px;
+    }}
+  </style>
+</head>
+<body>
+  <main class="container">
+    <header>
+      <div class="header-text">
+        <h1>{safe_title}</h1>
+        <p class="meta">Generado el {generated_at}</p>
+      </div>
+      {logo_html}
+    </header>
+    {body_content}
+  </main>
+</body>
+</html>
+"""
+
+        report_id = f"report_{uuid.uuid4().hex[:8]}"
+        safe_stem = _sanitize_filename(params.file_name, report_id)
+        file_path = artifacts_dir / f"{safe_stem}.html"
+        file_path.write_text(full_html, encoding="utf-8")
+
+        payload = {
+            "status": "success",
+            "report_id": report_id,
+            "title": params.title,
+            "blocks_count": len(params.blocks),
+            "max_blocks": max_blocks,
+            "artifact_path": str(file_path),
+            "has_logo": bool(logo_data_uri),
+            "message": f"Reporte HTML generado exitosamente en '{file_path}'.",
+        }
+        return ToolResult(
+            ok=True,
+            content=json.dumps(payload, ensure_ascii=False),
+            metadata={
+                "report_id": report_id,
+                "file_path": str(file_path),
+                "blocks_count": len(params.blocks),
+                "max_blocks": max_blocks,
+                "has_logo": bool(logo_data_uri),
+                "name": "generate_html_report_tool",
+            },
+        )
+    except Exception as exc:
+        return ToolResult(
+            ok=False,
+            content=f"Error al generar el reporte HTML: {exc}",
+            metadata={
+                "error_type": type(exc).__name__,
+                "name": "generate_html_report_tool",
+            },
+        )
+
+
+# =============================================================================
+# 7. TOOLS DE AGENT SKILLS
+# =============================================================================
 
 def load_skill_instructions_tool(
     args: LoadSkillSchema | dict[str, Any],
@@ -1431,53 +2118,9 @@ def load_skill_reference_tool(
         )
 
 
-MemoryKind = Literal[
-    "user_preference",
-    "business_rule",
-    "user_correction",
-    "kpi_definition",
-    "analysis_pattern",
-]
-
-
-class RecallMemoryArgs(BaseModel):
-    query: str | None = Field(
-        default=None,
-        description="Texto o palabra clave para buscar en `key` o en el contenido de memoria.",
-    )
-    kinds: list[MemoryKind] | None = Field(
-        default=None,
-        description=(
-            "Lista opcional de tipos a filtrar: user_preference, business_rule, "
-            "user_correction, kpi_definition, analysis_pattern."
-        ),
-    )
-    limit: int = Field(default=5, ge=1, le=20)
-
-
-class SaveMemoryArgs(BaseModel):
-    kind: MemoryKind = Field(...)
-    key: str = Field(..., min_length=1)
-    value: Any = Field(...)
-    source: str = Field(default="user_explicit")
-    confirmed: bool = Field(default=True)
-    durable: bool = Field(default=True)
-    confidence: float = Field(default=1.0, ge=0.0, le=1.0)
-    priority: int = Field(default=5, ge=1, le=10)
-    allow_duplicate_key: bool = Field(default=False)
-
-
-class SupersedeMemoryArgs(BaseModel):
-    old_memory_id: str = Field(..., min_length=1)
-    kind: MemoryKind = Field(...)
-    key: str = Field(..., min_length=1)
-    value: Any = Field(...)
-    source: str = Field(default="user_correction")
-    confirmed: bool = Field(default=True)
-    durable: bool = Field(default=True)
-    confidence: float = Field(default=1.0, ge=0.0, le=1.0)
-    priority: int = Field(default=5, ge=1, le=10)
-
+# =============================================================================
+# 8. TOOLS DE MEMORIA PERSISTENTE
+# =============================================================================
 
 def _normalize_value(value: Any) -> Any:
     if isinstance(value, str):
@@ -1749,6 +2392,10 @@ def supersede_memory_tool(
         )
 
 
+# =============================================================================
+# 9. SUITE DE VERIFICACIÓN INTEGRAL DE LAS 10 TOOLS
+# =============================================================================
+
 if __name__ == "__main__":
 
     SKILL_ROOT_PATH = Path(__file__).resolve().parent.parent / "skills"
@@ -1778,6 +2425,10 @@ if __name__ == "__main__":
     ro_db_pool = create_db_pool(read_only=True)
     rw_db_pool = create_db_pool(read_only=False)
 
+    chart_path: Path | None = None
+    excel_path: Path | None = None
+    report_path: Path | None = None
+
     try:
         ro_perms = inspect_db_pool_permissions(ro_db_pool, schema="northwind")
         memory_store = PostgresMemoryStore(pool=rw_db_pool, schema="agent_memory")
@@ -1797,6 +2448,7 @@ if __name__ == "__main__":
             db_has_write_permissions=ro_perms["db_has_write_permissions"],
             write_db_pool=rw_db_pool,
             memory_store=memory_store,
+            max_report_blocks=getattr(settings, "report_max_blocks", DEFAULT_MAX_REPORT_BLOCKS),
         )
 
         registry.register(
@@ -1837,6 +2489,37 @@ if __name__ == "__main__":
                 kind="local_write",
                 fn=create_plotly_chart_tool,
                 args_model=CreateChartSchema,
+                timeout_s=10.0,
+                retries=0,
+                backoff_s=0.05,
+                idempotent=False,
+            )
+        )
+
+        registry.register(
+            Tool(
+                name="export_excel_tool",
+                description="Exporta un dataset en memoria ('dataset_id') a un archivo Excel (.xlsx) descargable.",
+                kind="local_write",
+                fn=export_excel_tool,
+                args_model=ExportExcelSchema,
+                timeout_s=10.0,
+                retries=0,
+                backoff_s=0.05,
+                idempotent=False,
+            )
+        )
+
+        registry.register(
+            Tool(
+                name="generate_html_report_tool",
+                description=(
+                    "Genera un reporte estructurado en HTML (.html) para abrir en el navegador a partir de un título "
+                    "y una lista de bloques (parrafo, conclusion, grafico, tabla)."
+                ),
+                kind="local_write",
+                fn=generate_html_report_tool,
+                args_model=GenerateHtmlReportSchema,
                 timeout_s=10.0,
                 retries=0,
                 backoff_s=0.05,
@@ -1999,6 +2682,10 @@ if __name__ == "__main__":
             print(f"\n>>> [P3b] HitlRequiredError (filas plan) -> {exc}")
 
         # 2c. Ejecución en vivo supera hitl_max_execution_timeout_s
+        live_timeout_sql = (
+            "SELECT COUNT(*) AS total "
+            "FROM sales CROSS JOIN generate_series(1, 15000)"
+        )
         strict_exec_timeout_policy = ToolPolicy(
             expected_ro_user=settings.db_ro_user,
             hitl_max_estimated_latency_ms=float("inf"),
@@ -2007,7 +2694,7 @@ if __name__ == "__main__":
         )
         try:
             registry.run(
-                ToolCall(tool_name="execute_query_tool", arguments={"query": heavy_sql}),
+                ToolCall(tool_name="execute_query_tool", arguments={"query": live_timeout_sql}),
                 context=support_agent_context,
                 policy=strict_exec_timeout_policy,
             )
@@ -2074,9 +2761,9 @@ if __name__ == "__main__":
             policy=policy,
         )
         assert chart_res.ok
+        chart_id = chart_res.metadata["chart_id"]
         chart_path = Path(chart_res.metadata["file_path"])
         assert chart_path.exists()
-        chart_path.unlink(missing_ok=True)
         show_tool_result("[P5] create_plotly_chart_tool", chart_res)
 
         # =====================================================================
@@ -2224,9 +2911,106 @@ if __name__ == "__main__":
         assert supersede_res.ok
         show_tool_result("[P7e] supersede_memory_tool", supersede_res)
 
-        print("\n>>> TODAS LAS PRUEBAS DE LAS 8 TOOLS PASARON EXITOSAMENTE.")
+        # =====================================================================
+        # 7. EXPORTACIÓN EXCEL Y REPORTE HTML (export_excel & generate_html_report)
+        # =====================================================================
+        excel_res = registry.run(
+            ToolCall(
+                tool_name="export_excel_tool",
+                arguments={
+                    "dataset_id": dataset_id,
+                    "file_name": "test_export_ventas",
+                    "sheet_name": "VentasPrueba",
+                },
+            ),
+            context=support_agent_context,
+            policy=policy,
+        )
+        assert excel_res.ok and excel_res.metadata["rows_exported"] == 15
+        excel_path = Path(excel_res.metadata["file_path"])
+        assert excel_path.exists()
+        show_tool_result("[P8a] export_excel_tool", excel_res)
+
+        # 7b. Rechazo cuando supera max_report_blocks configurado en ExecutionContext
+        strict_report_ctx = support_agent_context.model_copy(update={"max_report_blocks": 2})
+        too_long_report_res = registry.run(
+            ToolCall(
+                tool_name="generate_html_report_tool",
+                arguments={
+                    "title": "Reporte Extenso de Prueba",
+                    "blocks": [
+                        {"type": "parrafo", "content": "Bloque 1."},
+                        {"type": "parrafo", "content": "Bloque 2."},
+                        {"type": "conclusion", "content": "Bloque 3 excedido."},
+                    ],
+                },
+            ),
+            context=strict_report_ctx,
+            policy=policy,
+        )
+        assert (
+            not too_long_report_res.ok
+            and too_long_report_res.metadata["error_type"] == "ReportMaxBlocksExceeded"
+            and too_long_report_res.metadata["max_blocks"] == 2
+        )
+        show_tool_result("[P8b] generate_html_report_tool (límite de bloques excedido)", too_long_report_res)
+
+        # 7c. Generación exitosa dentro del límite configurado
+        report_res = registry.run(
+            ToolCall(
+                tool_name="generate_html_report_tool",
+                arguments={
+                    "title": "Reporte de Prueba de Ventas",
+                    "file_name": "test_reporte_ventas",
+                    "blocks": [
+                        {
+                            "type": "parrafo",
+                            "heading": "Resumen Ejecutivo",
+                            "content": "Este reporte consolida la distribución de ventas por grupo.",
+                        },
+                        {
+                            "type": "tabla",
+                            "heading": "Detalle de Datos",
+                            "content": dataset_id,
+                        },
+                        {
+                            "type": "grafico",
+                            "heading": "Distribución Visual",
+                            "content": chart_id,
+                            "description": "Comparación del monto acumulado de ventas por cada grupo analizado en la muestra.",
+                        },
+                        {
+                            "type": "conclusion",
+                            "content": "Los tres grupos mantienen volúmenes consistentes en la muestra analizada.",
+                        },
+                    ],
+                },
+            ),
+            context=support_agent_context,
+            policy=policy,
+        )
+        assert report_res.ok and report_res.metadata["blocks_count"] == 4
+        report_path = Path(report_res.metadata["file_path"])
+        assert report_path.exists()
+        rendered_html = report_path.read_text(encoding="utf-8")
+        assert (
+            "<title>Reporte de Prueba de Ventas</title>" in rendered_html
+            and "plotly-graph-div" in rendered_html
+            and "Comparación del monto acumulado" in rendered_html
+        )
+        if report_res.metadata["has_logo"]:
+            assert 'class="header-logo"' in rendered_html
+        show_tool_result("[P8c] generate_html_report_tool", report_res)
+
+        print("\n>>> TODAS LAS PRUEBAS DE LAS 10 TOOLS PASARON EXITOSAMENTE.")
 
     finally:
+        # Limpieza automática de los artefactos generados durante la prueba.
+        # Si querés inspeccionar el .html y el .xlsx generados en el navegador/Excel, comentá este bucle.
+#        for artifact in (chart_path, excel_path, report_path):
+#            if artifact is not None:
+#                artifact.unlink(missing_ok=True)
+
         try:
             with rw_db_pool.connection() as conn:
                 with conn.transaction():

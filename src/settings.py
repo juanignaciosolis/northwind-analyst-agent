@@ -35,6 +35,10 @@ class Settings(BaseSettings):
     db_pool_max_connections: int = 10
     db_pool_timeout_seconds: int = 30
 
+    charts_dir: Path | None = None
+    artifacts_dir: Path | None = None
+    report_logo_path: Path | None = None
+    report_max_blocks: int = 6
 
     request_timeout_seconds: float = Field(default=20.0, gt=0)
     max_retries: int = Field(default=2, ge=0, le=8)

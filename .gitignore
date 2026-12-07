@@ -43,6 +43,9 @@ northwind/
 artifacts/*.json
 src/agent/artifacts/*.html
 src/agent/artifacts/*.json
+src/agent/artifacts/*.xlsx
+src/agent/artifacts/*.png
+src/agent/artifacts/*.md
 
 
 # Utils
