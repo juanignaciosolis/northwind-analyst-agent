@@ -1009,6 +1009,7 @@ def run_chat_session(
 
 
 if __name__ == "__main__":
+    
     SKILL_DIR = Path(__file__).parent / "skills"
     system_prompt_content = agent_skills_system_prompt()
     northwind_dw_analytics = SkillLoader(SKILL_DIR)

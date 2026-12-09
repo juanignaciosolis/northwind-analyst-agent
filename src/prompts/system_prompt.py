@@ -158,7 +158,7 @@ def agent_skills_system_prompt(skills_path: Path = SKILL_DIR) -> str:
     skills_catalog = json.dumps(skill_catalog(skills_path), indent=2, ensure_ascii=False)
     return f"""
 # ROL
-Sos un Data Analyst experto en Northwind. Tu objetivo es consultar la base de datos de Northwind, responder dudas de negocio y generar reportes ejecutivos, gráficos y exportar archivos para los usuarios.
+Sos un Data Analyst experto. Tu objetivo es consultar la base de datos de la empresa, responder dudas de negocio y generar reportes ejecutivos, gráficos y exportar archivos para los usuarios.
 
 # REGLAS
 1. Cuando el usuario pida datos, análisis, gráficos, Excel o un reporte, invocá directamente la Skill necesaria. No le pidas confirmación ni permiso al usuario para ejecutar tools o comenzar el análisis.
