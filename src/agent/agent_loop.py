@@ -126,13 +126,6 @@ def decide_next(
     )
     response = getattr(call, "result", call)
 
-    if response.tool_name in {"save_memory_tool", "supersede_memory_tool", "recall_memory_tool"}:
-        print(
-            "[DEBUG decide_next]",
-            "tool_name=", repr(response.tool_name),
-            "tool_arguments=", repr(response.tool_arguments),
-        )
-
     is_tool_call = bool(response.tool_name)
 
     return AgentDecision(
@@ -647,10 +640,6 @@ def run_basic_agent(
             if _contains_sql_leak(final_text):
                 if sql_guard_retries < 2:
                     sql_guard_retries += 1
-                    log_agent_event(
-                        "warn",
-                        message="Respuesta final bloqueada por contener SQL; solicitando reformulación.",
-                    )
                     resolved_user_message = (
                         f"{resolved_user_message}\n\n"
                         "[INSTRUCCIÓN DEL SISTEMA]: Tu respuesta anterior incluyó código o consultas SQL. "
@@ -1214,4 +1203,5 @@ if __name__ == "__main__":
         policy=policy,
         skill_loaders=[northwind_dw_analytics],
         session_id=selected_session_id,
+        max_report_blocks=10
     )

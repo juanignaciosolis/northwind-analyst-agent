@@ -11,6 +11,7 @@ import inspect
 import json
 import re
 import uuid
+import random
 
 import pandas as pd
 import plotly.express as px
@@ -889,6 +890,25 @@ ChartType = Literal[
     "multiareachart",
 ]
 
+high_contrast_pool = [
+        "#1f77b4",  # azul fuerte
+        "#d62728",  # rojo intenso
+        "#2ca02c",  # verde esmeralda
+        "#ff7f0e",  # naranja vivo
+        "#9467bd",  # púrpura
+        "#008080",  # verde azulado (teal)
+        "#e31a1c",  # carmesí
+        "#33a02c",  # verde bosque
+        "#6a3d9a",  # violeta oscuro
+        "#b15928",  # marrón cálido
+        "#0d47a1",  # azul marino
+        "#c2185b",  # magenta oscuro
+        "#00695c",  # petróleo oscuro
+        "#e65100",  # naranja quemado
+        "#4527a0",  # índigo
+        "#2e7d32",  # verde hoja
+    ]
+
 
 class CreateChartSchema(BaseModel):
     dataset_id: str | None = Field(
@@ -968,7 +988,7 @@ class ReportBlock(BaseModel):
         default=None,
         description=(
             "Texto explicativo que se muestra debajo del gráfico o tabla. "
-            "OBLIGATORIO cuando type='grafico'."
+            "OBLIGATORIO cuando type='grafico' o type='tabla'."
         ),
     )
 
@@ -986,10 +1006,10 @@ class ReportBlock(BaseModel):
                 "contenido",
                 "content",
             }
-            if clean_content.lower() in forbidden_placeholders or len(clean_content) < 15:
+            if clean_content.lower() in forbidden_placeholders or len(clean_content) < 100:
                 raise ValueError(
                     f"Para type='{self.type}', 'content' debe contener el texto real desarrollado "
-                    f"(al menos 15 caracteres), no el nombre del tipo ('{clean_content}')."
+                    f"(al menos 100 caracteres), no el nombre del tipo ('{clean_content}')."
                 )
 
         if self.type == "grafico":
@@ -1003,11 +1023,16 @@ class ReportBlock(BaseModel):
                     "Para type='grafico', el campo 'description' es obligatorio y debe explicar el gráfico."
                 )
 
-        if self.type == "tabla" and not clean_content.startswith("ds_"):
-            raise ValueError(
-                f"Para type='tabla', 'content' debe ser un 'dataset_id' válido (ej: 'ds_1234abcd'), "
-                f"se recibió '{clean_content}'."
-            )
+        if self.type == "tabla":
+            if not clean_content.startswith("ds_"):
+                raise ValueError(
+                    f"Para type='tabla', 'content' debe ser un 'dataset_id' válido (ej: 'ds_1234abcd'), "
+                    f"se recibió '{clean_content}'."
+                )
+            if not self.description or not self.description.strip():
+                raise ValueError(
+                    "Para type='tabla', el campo 'description' es obligatorio y debe explicar la tabla."
+                )
 
         return self
 
@@ -1023,7 +1048,7 @@ class GenerateHtmlReportSchema(BaseModel):
             "Lista ordenada de bloques. Ejemplo de estructura: "
             "[{'type': 'parrafo', 'heading': 'Resumen', 'content': 'Las ventas crecieron 12%...'}, "
             "{'type': 'grafico', 'heading': 'Tendencia', 'content': 'chart_1234abcd', 'description': 'El gráfico muestra...'}, "
-            "{'type': 'tabla', 'heading': 'Detalle', 'content': 'ds_1234abcd'}, "
+            "{'type': 'tabla', 'heading': 'Detalle', 'content': 'ds_1234abcd', 'description': 'La tabla detalla...'}, "
             "{'type': 'conclusion', 'heading': 'Conclusión', 'content': 'Se recomienda priorizar...'}]"
         ),
     )
@@ -1227,14 +1252,28 @@ def summarize_dataframe_tool(
         return ToolResult(ok=False, content="El dataset está vacío (0 filas).")
 
     try:
+        dedup_cols: list[str] = []
+        seen: dict[str, int] = {}
+        for col in df.columns:
+            col_str = str(col)
+            if col_str in seen:
+                seen[col_str] += 1
+                dedup_cols.append(f"{col_str}_{seen[col_str]}")
+            else:
+                seen[col_str] = 0
+                dedup_cols.append(col_str)
+
+        work_df = df.copy()
+        work_df.columns = dedup_cols
+
         results: dict[str, Any] = {
             "dataset_id": target_dataset_id,
-            "source_total_rows": len(df),
-            "columns": list(df.columns),
+            "source_total_rows": len(work_df),
+            "columns": dedup_cols,
         }
 
         if args.describe_numeric:
-            numeric_cols = df.select_dtypes(include=["number"])
+            numeric_cols = work_df.select_dtypes(include=["number"])
             if not numeric_cols.empty:
                 results["descriptive_statistics"] = (
                     numeric_cols.describe().T.round(2).to_dict(orient="index")
@@ -1242,7 +1281,7 @@ def summarize_dataframe_tool(
             else:
                 results["descriptive_statistics"] = "No hay columnas numéricas."
 
-        view_df = df.copy()
+        view_df = work_df
         if args.sort_by:
             if args.sort_by in view_df.columns:
                 view_df = view_df.sort_values(by=args.sort_by, ascending=args.ascending)
@@ -1304,7 +1343,7 @@ def create_plotly_chart_tool(
             metadata={"error_type": "ColumnNotFoundError", "name": "create_plotly_chart_tool"},
         )
 
-    color_palette = px.colors.qualitative.Bold
+    color_palette = random.sample(high_contrast_pool, len(high_contrast_pool))
     labels = {}
     if args.x_label:
         labels["x"] = args.x_label
@@ -3013,6 +3052,7 @@ if __name__ == "__main__":
                             "type": "tabla",
                             "heading": "Detalle de Datos",
                             "content": dataset_id,
+                            "description": "Detalle de los registros de ventas por grupo incluidos en la muestra.",
                         },
                         {
                             "type": "grafico",
