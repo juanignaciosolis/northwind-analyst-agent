@@ -433,7 +433,12 @@ def agent_session(
             or (conversation.session_id if conversation else None)
             or f"session_{uuid.uuid4().hex[:8]}"
         )
-        conv = conversation or Conversation(session_id=resolved_session_id)
+        conv = conversation or Conversation(
+            session_id=resolved_session_id,
+            pool=rw_db_pool,
+            schema="agent_memory",
+            user_id=user_id,
+        )
 
         store = checkpoint_store or JsonCheckpointStore(DEFAULT_CHECKPOINT_PATH)
         pending_run = store.find_pending_by_thread(resolved_session_id)
@@ -982,7 +987,7 @@ def run_chat_session(
                 and agent_run["stop_reason"] == "final_answer"
                 and agent_run["answer"].strip()
             ):
-                conv.add("user", agent_run["user_message"])
+                conv.add("user", user_input)
                 conv.add("assistant", agent_run["answer"])
                 if len(conv.messages) > keep_last_messages:
                     conv.compact(keep_last=keep_last_messages)
@@ -997,8 +1002,31 @@ def run_chat_session(
                 break
 
 
+def _fetch_known_sessions(limit: int = 10) -> list[str]:
+    """Obtiene los últimos session_id guardados en PostgreSQL para ofrecerlos al iniciar."""
+    pool = None
+    try:
+        pool = create_db_pool(read_only=False)
+        with pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT session_id
+                    FROM agent_memory.conversations
+                    ORDER BY updated_at DESC
+                    LIMIT %s;
+                    """,
+                    (limit,),
+                )
+                return [row[0] for row in cur.fetchall()]
+    except Exception:
+        return []
+    finally:
+        if pool is not None:
+            pool.close()
+
+
 if __name__ == "__main__":
-    
     SKILL_DIR = Path(__file__).parent / "skills"
     system_prompt_content = agent_skills_system_prompt()
     northwind_dw_analytics = SkillLoader(SKILL_DIR)
@@ -1092,7 +1120,7 @@ if __name__ == "__main__":
             description=(
                 "Genera un reporte ejecutivo a partir de un título "
                 "y una lista ordenada de bloques con 'type' ('parrafo', 'conclusion', 'grafico', 'tabla') y 'content' "
-                "(texto, 'chart_id' o 'dataset_id'). Los bloques de tipo 'grafico' requieren obligatoriamente 'description'. "
+                "(texto, 'chart_id' o 'dataset_id'). Los bloques de tipo 'grafico' y 'tabla' requieren obligatoriamente 'description'. "
                 "Usala cuando el usuario pida generar, armar o exportar un informe o reporte."
             ),
             kind="local_write",
@@ -1193,7 +1221,7 @@ if __name__ == "__main__":
         )
     )
 
-    known_sessions: list[str] = []
+    known_sessions = _fetch_known_sessions()
     selected_session_id = select_session_id(known_sessions)
 
     run_chat_session(
@@ -1203,5 +1231,5 @@ if __name__ == "__main__":
         policy=policy,
         skill_loaders=[northwind_dw_analytics],
         session_id=selected_session_id,
-        max_report_blocks=10
+        max_report_blocks=10,
     )

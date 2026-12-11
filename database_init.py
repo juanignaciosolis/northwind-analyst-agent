@@ -18,7 +18,7 @@ DW_TABLES = ["sales", "product", "customer", "city", "state"]
 DW_SEED_CHECK_TABLE = "sales"
 
 MEMORY_SCHEMA = "agent_memory"
-MEMORY_TABLES = ["memory"]
+MEMORY_TABLES = ["memory", "conversations", "conversation_messages"]
 
 
 def _tables_exist(cursor, schema: str, tables: list[str]) -> bool:
@@ -144,9 +144,11 @@ def init_database() -> None:
         conn.autocommit = False
 
         with conn.cursor() as cursor:
-            # 1. Schema y tabla de memoria persistente
+            # 1. Schema y tablas de memoria (persistente y conversacional)
             if _tables_exist(cursor, MEMORY_SCHEMA, MEMORY_TABLES):
-                logger.info("La tabla 'agent_memory.memory' ya existe. Se omite memory_schema.sql.")
+                logger.info(
+                    f"Las tablas {MEMORY_TABLES} en '{MEMORY_SCHEMA}' ya existen. Se omite memory_schema.sql."
+                )
             else:
                 _run_sql_file(cursor, MEMORY_SCHEMA_SQL_PATH, "schema de memoria")
 
@@ -176,6 +178,9 @@ def init_database() -> None:
             verify_cur.execute("SELECT COUNT(*) FROM agent_memory.memory;")
             memory_count = verify_cur.fetchone()[0]
 
+            verify_cur.execute("SELECT COUNT(*) FROM agent_memory.conversations;")
+            conv_count = verify_cur.fetchone()[0]
+
             verify_cur.execute(
                 "SELECT rolconfig FROM pg_catalog.pg_roles WHERE rolname = %s;",
                 (ro_user,),
@@ -185,8 +190,8 @@ def init_database() -> None:
 
         summary_msg = (
             f"OK | Inicialización completa: schema 'northwind' listo "
-            f"({sales_count} filas en sales), 'agent_memory.memory' listo "
-            f"({memory_count} registros) y rol '{ro_user}' configurado ({ro_config})."
+            f"({sales_count} filas en sales), 'agent_memory' listo "
+            f"({memory_count} memorias, {conv_count} conversaciones) y rol '{ro_user}' configurado ({ro_config})."
         )
         logger.info(summary_msg)
         print(summary_msg, flush=True)

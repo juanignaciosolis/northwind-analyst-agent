@@ -1,38 +1,35 @@
+from __future__ import annotations
+
 from dataclasses import dataclass, field
-import json
-import os
-from pathlib import Path
-import re
 import time
 from typing import Any, Literal
+
 from google import genai
 from google.genai import types
+from psycopg.rows import dict_row
+from psycopg_pool import ConnectionPool
 
 from src.settings import settings
+from src.utils.database import create_db_pool
 
 
 Role = Literal["user", "assistant"]
 
 DEFAULT_SUMMARY_MODEL = "gemini-3.1-flash-lite"
-DEFAULT_STORAGE_DIR = Path(__file__).resolve().parent / 'conversation_history'
 DEFAULT_SUMMARY_SYSTEM = (
-    "Eres un asistente de compactación de historial de conversacion "
-    "Tu objetivo es crea un resumen breve, preciso y factual con los datos proporcioandos."
-    "Conserva tablas, métricas, filtros, decisiones y hallazgos clave;"
-    "omite saludos y relleno."
+    "Eres un asistente de compactación de historial de conversacion. "
+    "Tu objetivo es crear un resumen breve, preciso y factual con los datos proporcionados. "
+    "Conserva tablas, métricas, filtros, decisiones y hallazgos clave; "
+    "omite saludos y relleno. "
     "Responde solo con el resumen."
 )
-
-
-def _sanitizar_identificador(session_id: str) -> str:
-    limpio = re.sub(r"[^A-Za-z0-9._-]+", "_", session_id.strip())
-    return limpio.strip("._") or "default_session"
 
 
 @dataclass
 class Message:
     role: Role
     content: str
+    message_id: int | None = None
 
     def to_dict(self) -> dict[str, str]:
         return {"role": self.role, "content": self.content}
@@ -41,11 +38,12 @@ class Message:
 @dataclass
 class Conversation:
     session_id: str
+    pool: ConnectionPool
+    schema: str = "agent_memory"
+    user_id: str = ""
     summary_model: str = DEFAULT_SUMMARY_MODEL
     messages: list[Message] = field(default_factory=list)
     summary: str = ""
-    storage_dir: Path | str = DEFAULT_STORAGE_DIR
-    storage_path: Path | str | None = None
     auto_save: bool = True
     _genai_client: genai.Client | None = field(default=None, init=False, repr=False)
     _explicit_summary_model: bool = field(default=False, init=False, repr=False)
@@ -53,70 +51,84 @@ class Conversation:
     def __post_init__(self) -> None:
         if self.summary_model != DEFAULT_SUMMARY_MODEL:
             self._explicit_summary_model = True
-        if self.json_path.exists():
-            self.load()
-        elif self.auto_save:
+        loaded = self.load()
+        if not loaded and self.auto_save:
             self.save()
 
     @property
-    def json_path(self) -> Path:
-        if self.storage_path is not None:
-            return Path(self.storage_path)
-        base_dir = Path(self.storage_dir)
-        filename = f"conversation_{_sanitizar_identificador(self.session_id)}.json"
-        return base_dir / filename
+    def _conv_table(self) -> str:
+        return f"{self.schema}.conversations"
 
-    def save(self) -> Path:
-        """Guarda el estado conversacional de la sesión en disco en formato JSON."""
-        target = self.json_path
-        target.parent.mkdir(parents=True, exist_ok=True)
+    @property
+    def _msg_table(self) -> str:
+        return f"{self.schema}.conversation_messages"
 
-        payload: dict[str, Any] = {
-            "session_id": self.session_id,
-            "summary_model": self.summary_model,
-            "summary": self.summary,
-            "messages": [msg.to_dict() for msg in self.messages],
-        }
-
-        tmp_path = target.with_name(f".{target.name}.{os.getpid()}.tmp")
-        with tmp_path.open("w", encoding="utf-8") as fh:
-            json.dump(payload, fh, ensure_ascii=False, indent=2)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_path, target)
-        return target
+    def save(self) -> None:
+        """Upsert de los metadatos de la sesión y su resumen compactado en PostgreSQL."""
+        query = f"""
+            INSERT INTO {self._conv_table} (
+                session_id, user_id, summary_model, summary, updated_at
+            )
+            VALUES (%s, %s, %s, %s, NOW())
+            ON CONFLICT (session_id) DO UPDATE SET
+                user_id = COALESCE(NULLIF(EXCLUDED.user_id, ''), {self._conv_table}.user_id),
+                summary_model = EXCLUDED.summary_model,
+                summary = EXCLUDED.summary,
+                updated_at = NOW();
+        """
+        with self.pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    query,
+                    (self.session_id, self.user_id, self.summary_model, self.summary),
+                )
+            conn.commit()
 
     def load(self) -> bool:
-        """Carga el estado conversacional desde el JSON si existe."""
-        target = self.json_path
-        if not target.exists():
-            return False
+        """Carga el resumen y los mensajes activos (no compactados) desde PostgreSQL."""
+        conv_query = f"""
+            SELECT session_id, user_id, summary_model, summary
+            FROM {self._conv_table}
+            WHERE session_id = %s;
+        """
+        msg_query = f"""
+            SELECT message_id, role, content
+            FROM {self._msg_table}
+            WHERE session_id = %s
+              AND is_compacted = FALSE
+            ORDER BY message_id ASC;
+        """
+        with self.pool.connection() as conn:
+            with conn.cursor(row_factory=dict_row) as cur:
+                cur.execute(conv_query, (self.session_id,))
+                conv_row = cur.fetchone()
+                if not conv_row:
+                    return False
 
-        with target.open("r", encoding="utf-8") as fh:
-            data = json.load(fh)
+                if not self.user_id and conv_row.get("user_id"):
+                    self.user_id = conv_row["user_id"]
 
-        if not isinstance(data, dict):
-            return False
+                if (
+                    not self._explicit_summary_model
+                    and isinstance(conv_row.get("summary_model"), str)
+                    and conv_row["summary_model"].strip()
+                ):
+                    self.summary_model = conv_row["summary_model"].strip()
 
-        if not self._explicit_summary_model and isinstance(data.get("summary_model"), str) and data["summary_model"].strip():
-            self.summary_model = data["summary_model"].strip()
+                self.summary = conv_row.get("summary") or ""
 
-        if isinstance(data.get("summary"), str):
-            self.summary = data["summary"]
+                cur.execute(msg_query, (self.session_id,))
+                msg_rows = cur.fetchall()
 
-        raw_messages = data.get("messages")
-        if isinstance(raw_messages, list):
-            cargados: list[Message] = []
-            for item in raw_messages:
-                if isinstance(item, dict) and item.get("role") in ("user", "assistant"):
-                    cargados.append(
-                        Message(
-                            role=item["role"],
-                            content=str(item.get("content", "")),
-                        )
-                    )
-            self.messages = cargados
-
+        self.messages = [
+            Message(
+                role=row["role"],
+                content=str(row["content"]),
+                message_id=row["message_id"],
+            )
+            for row in msg_rows
+            if row.get("role") in ("user", "assistant")
+        ]
         return True
 
     def _get_client(self) -> genai.Client:
@@ -157,9 +169,35 @@ class Conversation:
         raise RuntimeError(f"Error al generar resumen con Gemini ({model})") from last_exc
 
     def add(self, role: Role, content: str) -> None:
-        self.messages.append(Message(role=role, content=content))
+        msg = Message(role=role, content=content)
+        self.messages.append(msg)
+
         if self.auto_save:
-            self.save()
+            upsert_conv = f"""
+                INSERT INTO {self._conv_table} (
+                    session_id, user_id, summary_model, summary, updated_at
+                )
+                VALUES (%s, %s, %s, %s, NOW())
+                ON CONFLICT (session_id) DO UPDATE SET
+                    user_id = COALESCE(NULLIF(EXCLUDED.user_id, ''), {self._conv_table}.user_id),
+                    updated_at = NOW();
+            """
+            insert_msg = f"""
+                INSERT INTO {self._msg_table} (session_id, role, content)
+                VALUES (%s, %s, %s)
+                RETURNING message_id;
+            """
+            with self.pool.connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        upsert_conv,
+                        (self.session_id, self.user_id, self.summary_model, self.summary),
+                    )
+                    cur.execute(insert_msg, (self.session_id, role, content))
+                    row = cur.fetchone()
+                    if row:
+                        msg.message_id = row[0]
+                conn.commit()
 
     def recent(self, max_messages: int = 10) -> list[Message]:
         if max_messages <= 0:
@@ -189,7 +227,7 @@ class Conversation:
         max_output_tokens: int = 384,
         temperature: float = 0.0,
     ) -> dict[str, Any]:
-        """Compacta mensajes antiguos encadenándolos con `self.summary` y deja `keep_last` recientes."""
+        """Compacta mensajes antiguos en `self.summary` y marca los viejos en PostgreSQL."""
         if keep_last < 0 or summary_item_chars <= 0:
             raise ValueError("keep_last debe ser >= 0 y summary_item_chars > 0")
 
@@ -234,13 +272,51 @@ class Conversation:
         self.messages = recent_messages
 
         if self.auto_save:
-            self.save()
+            compacted_ids = [m.message_id for m in old_messages if m.message_id is not None]
+            with self.pool.connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        f"""
+                        INSERT INTO {self._conv_table} (
+                            session_id, user_id, summary_model, summary, updated_at
+                        )
+                        VALUES (%s, %s, %s, %s, NOW())
+                        ON CONFLICT (session_id) DO UPDATE SET
+                            summary_model = EXCLUDED.summary_model,
+                            summary = EXCLUDED.summary,
+                            updated_at = NOW();
+                        """,
+                        (self.session_id, self.user_id, self.summary_model, self.summary),
+                    )
+                    if compacted_ids:
+                        cur.execute(
+                            f"""
+                            UPDATE {self._msg_table}
+                            SET is_compacted = TRUE
+                            WHERE session_id = %s
+                              AND message_id = ANY(%s);
+                            """,
+                            (self.session_id, compacted_ids),
+                        )
+                conn.commit()
 
         return {
             "summary": self.summary,
             "history": self.as_dicts(keep_last if keep_last > 0 else 10),
             "compacted_count": len(old_messages),
         }
+
+    def clear(self) -> None:
+        """Elimina la sesión y todos sus mensajes en PostgreSQL."""
+        self.messages = []
+        self.summary = ""
+        with self.pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"DELETE FROM {self._conv_table} WHERE session_id = %s;",
+                    (self.session_id,),
+                )
+            conn.commit()
 
 
 def _mostrar_todos_los_mensajes(titulo: str, mensajes: list[Message]) -> None:
@@ -277,71 +353,61 @@ def _mostrar_resultado_compactacion(
 
 
 if __name__ == "__main__":
-    conv = Conversation(session_id="chat-texto-visible-01")
+    pool = create_db_pool(read_only=False)
+    try:
+        conv = Conversation(
+            session_id="chat-pg-test-01",
+            pool=pool,
+            schema="agent_memory",
+            user_id="test_user",
+        )
+        conv.clear()
 
-    bloque_1: list[tuple[Role, str]] = [
-        ("user", "Analicemos las ventas de 2025 considerando solo operaciones confirmadas."),
-        ("assistant", "Las ventas confirmadas de 2025 suman $48.200.000 en 12.430 operaciones."),
-        ("user", "¿Qué rubro vendió más y cuál fue su margen bruto?"),
-        ("assistant", "El rubro de electrónica lideró con $19.500.000 (40,5%) y un margen bruto del 28,4%."),
-        ("user", "Excluye devoluciones y compara el tercer trimestre contra el cuarto."),
-        ("assistant", "Sin devoluciones, el cuarto trimestre creció un 14,2% frente al tercero ($14.100.000 contra $12.345.000)."),
-        ("user", "¿Cómo fue el ticket promedio por canal de venta?"),
-        ("assistant", "El canal online tuvo un ticket promedio de $3.850 y las sucursales $4.120."),
-        ("user", "Decime los tres productos con más unidades vendidas."),
-        ("assistant", "Los tres primeros fueron teclado mecánico (4.200 unidades), mouse inalámbrico (3.890) y hub USB-C (3.110)."),
-        ("user", "¿Faltó stock de alguno de esos tres productos?"),
-        ("assistant", "Sí, el hub USB-C tuvo faltante de stock durante 9 días en noviembre."),
-        ("user", "¿Qué margen dejaron los accesorios frente a los periféricos?"),
-        ("assistant", "Los accesorios dejaron un 31,0% de margen y los periféricos un 26,8%."),
-    ]
+        bloque_1: list[tuple[Role, str]] = [
+            ("user", "Analicemos las ventas de 2025 considerando solo operaciones confirmadas."),
+            ("assistant", "Las ventas confirmadas de 2025 suman $48.200.000 en 12.430 operaciones."),
+            ("user", "¿Qué rubro vendió más y cuál fue su margen bruto?"),
+            ("assistant", "El rubro de electrónica lideró con $19.500.000 (40,5%) y un margen bruto del 28,4%."),
+            ("user", "Excluye devoluciones y compara el tercer trimestre contra el cuarto."),
+            ("assistant", "Sin devoluciones, el cuarto trimestre creció un 14,2% frente al tercero ($14.100.000 contra $12.345.000)."),
+            ("user", "¿Cómo fue el ticket promedio por canal de venta?"),
+            ("assistant", "El canal online tuvo un ticket promedio de $3.850 y las sucursales $4.120."),
+            ("user", "Decime los tres productos con más unidades vendidas."),
+            ("assistant", "Los tres primeros fueron teclado mecánico (4.200 unidades), mouse inalámbrico (3.890) y hub USB-C (3.110)."),
+            ("user", "¿Faltó stock de alguno de esos tres productos?"),
+            ("assistant", "Sí, el hub USB-C tuvo faltante de stock durante 9 días en noviembre."),
+            ("user", "¿Qué margen dejaron los accesorios frente a los periféricos?"),
+            ("assistant", "Los accesorios dejaron un 31,0% de margen y los periféricos un 26,8%."),
+        ]
 
-    for role, content in bloque_1:
-        conv.add(role, content)
+        for role, content in bloque_1:
+            conv.add(role, content)
 
-    _mostrar_todos_los_mensajes("TODOS LOS MENSAJES DEL BLOQUE 1 (#01 al #14)", conv.messages)
+        _mostrar_todos_los_mensajes("TODOS LOS MENSAJES DEL BLOQUE 1 (#01 al #14)", conv.messages)
 
-    prev_1 = conv.summary
-    van_a_resumen_1 = conv.messages[:-10]
-    conv.compact(keep_last=10)
+        prev_1 = conv.summary
+        van_a_resumen_1 = conv.messages[:-10]
+        conv.compact(keep_last=10)
 
-    _mostrar_resultado_compactacion(
-        etiqueta="PRIMERA COMPACTACIÓN (#01-#04 al resumen | #05-#14 quedan en los 10)",
-        resumen_previo=prev_1,
-        mensajes_que_van_a_resumen=van_a_resumen_1,
-        resumen_resultante=conv.summary,
-        diez_mensajes_activos=conv.as_dicts(10),
-    )
+        _mostrar_resultado_compactacion(
+            etiqueta="PRIMERA COMPACTACIÓN (#01-#04 al resumen | #05-#14 quedan en los 10)",
+            resumen_previo=prev_1,
+            mensajes_que_van_a_resumen=van_a_resumen_1,
+            resumen_resultante=conv.summary,
+            diez_mensajes_activos=conv.as_dicts(10),
+        )
 
-    bloque_2_nuevos: list[tuple[Role, str]] = [
-        ("user", "Ahora veamos clientes recurrentes, los que compraron al menos tres veces."),
-        ("assistant", "Hay 1.820 clientes recurrentes y concentran el 62% de los ingresos."),
-        ("user", "¿Qué zona tuvo mayor retención en el último trimestre?"),
-        ("assistant", "La zona norte tuvo la mayor retención con un 74,5%."),
-        ("user", "¿Cuál fue el costo de adquisición promedio por cliente nuevo?"),
-        ("assistant", "El costo de adquisición promedio fue de $1.450 por cliente nuevo."),
-        ("user", "¿Qué medio de pago fue el más utilizado en tienda física?"),
-        ("assistant", "La tarjeta de crédito en cuotas representó el 54% de las ventas en tienda física."),
-        ("user", "¿Hubo diferencia de margen entre ventas en cuotas y pago al contado?"),
-        ("assistant", "Sí, el pago al contado dejó 4,5 puntos porcentuales más de margen neto."),
-    ]
+        # Verificar recarga desde PostgreSQL en una nueva instancia
+        conv_reloaded = Conversation(
+            session_id="chat-pg-test-01",
+            pool=pool,
+            schema="agent_memory",
+            user_id="test_user",
+        )
+        assert len(conv_reloaded.messages) == 10
+        assert conv_reloaded.summary == conv.summary
+        print("\n[OK] Recarga de sesión desde PostgreSQL verificada correctamente.")
 
-    for role, content in bloque_2_nuevos:
-        conv.add(role, content)
-
-    _mostrar_todos_los_mensajes(
-        "TODOS LOS MENSAJES ACUMULADOS ANTES DE COMPACTAR (10 anteriores + 10 nuevos = 20)",
-        conv.messages,
-    )
-
-    prev_2 = conv.summary
-    van_a_resumen_2 = conv.messages[:-10]
-    conv.compact(keep_last=10)
-
-    _mostrar_resultado_compactacion(
-        etiqueta="SEGUNDA COMPACTACIÓN (Resumen 1 + 10 anteriores al resumen | 10 nuevos quedan activos)",
-        resumen_previo=prev_2,
-        mensajes_que_van_a_resumen=van_a_resumen_2,
-        resumen_resultante=conv.summary,
-        diez_mensajes_activos=conv.as_dicts(10),
-    )
+        conv_reloaded.clear()
+    finally:
+        pool.close()
