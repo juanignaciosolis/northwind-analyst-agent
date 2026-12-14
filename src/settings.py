@@ -60,6 +60,10 @@ class Settings(BaseSettings):
     prompt_version: str = "v1"
     code_version: str = "local"
 
+    gemini_judge_model: str = "gemini-2.5-pro"
+    gemini_judge_input_usd_per_million: float | None = Field(default=None, ge=0)
+    gemini_judge_output_usd_per_million: float | None = Field(default=None, ge=0)
+
     @property
     def opneai_output_usd_per_million(self) -> float:
         """Alias de compatibilidad para código legado (ej. src/utils/tokenomics.py)."""
