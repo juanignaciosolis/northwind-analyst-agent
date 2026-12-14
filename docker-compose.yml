@@ -1,5 +1,3 @@
-version: '3.8'
-
 services:
   # 1. El motor de la base de datos con el volumen local explicitado
   postgres_db:
