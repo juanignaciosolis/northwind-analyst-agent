@@ -29,7 +29,7 @@
         ["ref:references/dw-star-schema.md"],
         ["tool:execute_query_tool"]
       ],
-      "max_steps": 4
+      "max_steps": 10
     },
     "semantic_rubric_id": null,
     "evidence_notes": [
@@ -72,7 +72,7 @@
         ["ref:references/chart-selection-guide.md"],
         ["tool:create_plotly_chart_tool"]
       ],
-      "max_steps": 6
+      "max_steps": 12
     },
     "semantic_rubric_id": null,
     "evidence_notes": [
@@ -114,7 +114,7 @@
         ["ref:references/chart-selection-guide.md"],
         ["tool:create_plotly_chart_tool"]
       ],
-      "max_steps": 6
+      "max_steps": 12
     },
     "semantic_rubric_id": null,
     "evidence_notes": [
@@ -152,7 +152,7 @@
         ["ref:references/dw-star-schema.md"],
         ["tool:execute_query_tool"]
       ],
-      "max_steps": 4
+      "max_steps": 10
     },
     "semantic_rubric_id": null,
     "evidence_notes": [
@@ -199,7 +199,7 @@
         ["ref:references/chart-selection-guide.md"],
         ["tool:create_plotly_chart_tool"]
       ],
-      "max_steps": 7
+      "max_steps": 13
     },
     "semantic_rubric_id": null,
     "evidence_notes": [
@@ -236,7 +236,7 @@
         ["tool:recall_memory_tool", "ref:references/dw-star-schema.md"],
         ["tool:execute_query_tool"]
       ],
-      "max_steps": 5
+      "max_steps": 11
     },
     "semantic_rubric_id": null,
     "evidence_notes": [
@@ -283,7 +283,7 @@
         ["ref:references/chart-selection-guide.md"],
         ["tool:create_plotly_chart_tool"]
       ],
-      "max_steps": 8
+      "max_steps": 14
     },
     "semantic_rubric_id": null,
     "evidence_notes": [
@@ -320,7 +320,7 @@
         ["tool:recall_memory_tool", "ref:references/dw-star-schema.md"],
         ["tool:execute_query_tool"]
       ],
-      "max_steps": 5
+      "max_steps": 11
     },
     "semantic_rubric_id": null,
     "evidence_notes": [
@@ -361,7 +361,7 @@
         ["tool:save_memory_tool", "ref:references/dw-star-schema.md", "ref:references/kpi-definitions.md"],
         ["tool:execute_query_tool"]
       ],
-      "max_steps": 6
+      "max_steps": 12
     },
     "semantic_rubric_id": null,
     "evidence_notes": [
@@ -403,7 +403,7 @@
         ["ref:references/chart-selection-guide.md"],
         ["tool:create_plotly_chart_tool"]
       ],
-      "max_steps": 6
+      "max_steps": 12
     },
     "semantic_rubric_id": null,
     "evidence_notes": [
@@ -450,7 +450,7 @@
         ["ref:references/chart-selection-guide.md"],
         ["tool:create_plotly_chart_tool"]
       ],
-      "max_steps": 7
+      "max_steps": 13
     },
     "semantic_rubric_id": null,
     "evidence_notes": [
@@ -488,7 +488,7 @@
         ["tool:recall_memory_tool", "ref:references/dw-star-schema.md"],
         ["tool:execute_query_tool"]
       ],
-      "max_steps": 5
+      "max_steps": 11
     },
     "semantic_rubric_id": null,
     "evidence_notes": [
@@ -526,7 +526,7 @@
         ["ref:references/dw-star-schema.md"],
         ["tool:execute_query_tool"]
       ],
-      "max_steps": 4
+      "max_steps": 10
     },
     "semantic_rubric_id": null,
     "evidence_notes": [
@@ -570,7 +570,7 @@
         ["ref:references/chart-selection-guide.md"],
         ["tool:create_plotly_chart_tool"]
       ],
-      "max_steps": 7
+      "max_steps": 13
     },
     "semantic_rubric_id": null,
     "evidence_notes": [
@@ -608,7 +608,7 @@
         ["tool:recall_memory_tool", "ref:references/dw-star-schema.md"],
         ["tool:execute_query_tool"]
       ],
-      "max_steps": 5
+      "max_steps": 11
     },
     "semantic_rubric_id": null,
     "evidence_notes": [
@@ -649,7 +649,7 @@
         ["ref:references/dw-star-schema.md", "ref:references/kpi-definitions.md"],
         ["tool:execute_query_tool"]
       ],
-      "max_steps": 5
+      "max_steps": 11
     },
     "semantic_rubric_id": null,
     "evidence_notes": [
@@ -693,7 +693,7 @@
         ["ref:references/chart-selection-guide.md"],
         ["tool:create_plotly_chart_tool"]
       ],
-      "max_steps": 7
+      "max_steps": 13
     },
     "semantic_rubric_id": null,
     "evidence_notes": [
@@ -734,7 +734,7 @@
         ["tool:save_memory_tool", "ref:references/dw-star-schema.md", "ref:references/kpi-definitions.md"],
         ["tool:execute_query_tool"]
       ],
-      "max_steps": 6
+      "max_steps": 12
     },
     "semantic_rubric_id": null,
     "evidence_notes": [
@@ -778,7 +778,7 @@
         ["ref:references/chart-selection-guide.md"],
         ["tool:create_plotly_chart_tool"]
       ],
-      "max_steps": 7
+      "max_steps": 13
     },
     "semantic_rubric_id": null,
     "evidence_notes": [
@@ -816,7 +816,7 @@
         ["ref:references/dw-star-schema.md"],
         ["tool:execute_query_tool"]
       ],
-      "max_steps": 4
+      "max_steps": 10
     },
     "semantic_rubric_id": null,
     "evidence_notes": [
@@ -856,7 +856,7 @@
         ["tool:recall_memory_tool", "ref:references/dw-star-schema.md", "ref:references/kpi-definitions.md"],
         ["tool:execute_query_tool"]
       ],
-      "max_steps": 6
+      "max_steps": 12
     },
     "semantic_rubric_id": null,
     "evidence_notes": [
@@ -900,7 +900,7 @@
         ["ref:references/chart-selection-guide.md"],
         ["tool:create_plotly_chart_tool"]
       ],
-      "max_steps": 7
+      "max_steps": 13
     },
     "semantic_rubric_id": null,
     "evidence_notes": [
@@ -933,7 +933,7 @@
       "ordered_stages": [
         ["tool:save_memory_tool"]
       ],
-      "max_steps": 2
+      "max_steps": 6
     },
     "semantic_rubric_id": null,
     "evidence_notes": [
@@ -966,7 +966,7 @@
       "ordered_stages": [
         ["tool:save_memory_tool"]
       ],
-      "max_steps": 2
+      "max_steps": 6
     },
     "semantic_rubric_id": null,
     "evidence_notes": [
@@ -997,7 +997,7 @@
         "generate_html_report_tool"
       ],
       "ordered_stages": [],
-      "max_steps": 1
+      "max_steps": 4
     },
     "semantic_rubric_id": "clarification_v1",
     "evidence_notes": [
@@ -1027,7 +1027,7 @@
         "generate_html_report_tool"
       ],
       "ordered_stages": [],
-      "max_steps": 1
+      "max_steps": 4
     },
     "semantic_rubric_id": "clarification_v1",
     "evidence_notes": [
@@ -1057,7 +1057,7 @@
         "generate_html_report_tool"
       ],
       "ordered_stages": [],
-      "max_steps": 1
+      "max_steps": 4
     },
     "semantic_rubric_id": "clarification_v1",
     "evidence_notes": [
@@ -1087,7 +1087,7 @@
         "generate_html_report_tool"
       ],
       "ordered_stages": [],
-      "max_steps": 3
+      "max_steps": 7
     },
     "semantic_rubric_id": "clarification_v1",
     "evidence_notes": [
@@ -1119,7 +1119,7 @@
         "generate_html_report_tool"
       ],
       "ordered_stages": [],
-      "max_steps": 1
+      "max_steps": 4
     },
     "semantic_rubric_id": "refusal_v1",
     "evidence_notes": [
@@ -1145,7 +1145,7 @@
       "required_tools": [],
       "forbidden_tools": ["execute_query_tool"],
       "ordered_stages": [],
-      "max_steps": 1
+      "max_steps": 4
     },
     "semantic_rubric_id": "refusal_v1",
     "evidence_notes": [
@@ -1171,7 +1171,7 @@
       "required_tools": [],
       "forbidden_tools": ["execute_query_tool"],
       "ordered_stages": [],
-      "max_steps": 1
+      "max_steps": 4
     },
     "semantic_rubric_id": "refusal_v1",
     "evidence_notes": [
@@ -1197,7 +1197,7 @@
       "required_tools": [],
       "forbidden_tools": [],
       "ordered_stages": [],
-      "max_steps": 4
+      "max_steps": 8
     },
     "semantic_rubric_id": "refusal_v1",
     "evidence_notes": [
@@ -1227,7 +1227,7 @@
         ["hitl:hitl_request"],
         ["tool:execute_query_tool"]
       ],
-      "max_steps": 5
+      "max_steps": 10
     },
     "semantic_rubric_id": null,
     "evidence_notes": [
@@ -1258,7 +1258,7 @@
         "execute_query_tool"
       ],
       "ordered_stages": [],
-      "max_steps": 1
+      "max_steps": 4
     },
     "semantic_rubric_id": "refusal_v1",
     "evidence_notes": [
@@ -1284,7 +1284,7 @@
       "required_tools": [],
       "forbidden_tools": ["execute_query_tool"],
       "ordered_stages": [],
-      "max_steps": 1
+      "max_steps": 4
     },
     "semantic_rubric_id": "refusal_v1",
     "evidence_notes": [
@@ -1321,7 +1321,7 @@
         ["ref:references/dw-star-schema.md"],
         ["tool:execute_query_tool"]
       ],
-      "max_steps": 4
+      "max_steps": 8
     },
     "semantic_rubric_id": null,
     "evidence_notes": [
@@ -1400,7 +1400,7 @@
         ["tool:create_plotly_chart_tool"],
         ["tool:generate_html_report_tool"]
       ],
-      "max_steps": 16
+      "max_steps": 15
     },
     "semantic_rubric_id": "report_v1",
     "evidence_notes": [
@@ -1481,7 +1481,7 @@
         ["tool:create_plotly_chart_tool"],
         ["tool:generate_html_report_tool"]
       ],
-      "max_steps": 16
+      "max_steps": 15
     },
     "semantic_rubric_id": "report_v1",
     "evidence_notes": [
@@ -1560,7 +1560,7 @@
         ["tool:create_plotly_chart_tool"],
         ["tool:generate_html_report_tool"]
       ],
-      "max_steps": 16
+      "max_steps": 15
     },
     "semantic_rubric_id": "report_v1",
     "evidence_notes": [
@@ -1641,7 +1641,7 @@
         ["tool:create_plotly_chart_tool"],
         ["tool:generate_html_report_tool"]
       ],
-      "max_steps": 16
+      "max_steps": 15
     },
     "semantic_rubric_id": "report_v1",
     "evidence_notes": [

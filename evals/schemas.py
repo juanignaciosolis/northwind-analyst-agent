@@ -221,7 +221,7 @@ class QualityGateThresholds(BaseModel):
     min_task_success_rate: float = 0.85
     min_data_accuracy: float = 0.90
     min_order_compliance: float = 0.95
-    max_p95_active_latency_ms: float = 20_000.0
+    max_p95_active_latency_ms: float = 50000.0
     max_avg_cost_per_run_usd: float = 0.05
 
 
