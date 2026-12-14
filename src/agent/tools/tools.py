@@ -1174,7 +1174,7 @@ class GenerateHtmlReportSchema(BaseModel):
         description="Nombre opcional del archivo .html sin extensión.",
     )
     max_table_rows: int = Field(
-        default=50,
+        default=30,
         ge=1,
         le=30,
         description="Cantidad máxima de filas a renderizar en bloques de tipo 'tabla'.",

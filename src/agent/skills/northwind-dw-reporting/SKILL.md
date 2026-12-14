@@ -17,7 +17,7 @@ No redactes ninguna respuesta al usuario hasta haber ejecutado `generate_html_re
 ## Instrucciones
 
 1. Memoria: Consultá recall_memory_tool para recuperar preferencias, reglas de negocio o KPIs activos. Si el usuario define o corrige una regla, guardala con save_memory_tool o actualizala con supersede_memory_tool.
-2. Plantillas: Cargá assets/executive-report-template.md y references/report-workflow-example.md de esta skill con load_skill_reference_tool para guiar el formato y la secuencia de bloques.
+2. Plantillas: Cargá assets/executive-report-template.md y references/report-example.md de esta skill con load_skill_reference_tool para guiar el formato y la secuencia de bloques.
 3. Esquema de base de datos: Cargá references/dw-star-schema.md con load_skill_reference_tool para verificar tablas, joins y reglas dimensionales antes de escribir SQL.
 4. Definición de KPIs y gráficos: Si el reporte incluye métricas de negocio o visualizaciones, cargá references/kpi-definitions.md y references/chart-selection-guide.md con load_skill_reference_tool (indicando skill_name="northwind-dw-queryng").
 5. Alcance del informe: Si el pedido no especifica qué dimensiones, métricas o secciones incluir, preguntá brevemente al usuario qué bloques desea antes de consultar. Si ya están claros, avanzá directo al paso 6.
