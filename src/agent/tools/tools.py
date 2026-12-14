@@ -48,6 +48,13 @@ DEFAULT_REPORT_LOGO_PATH = (
 )
 DEFAULT_MAX_REPORT_BLOCKS = 6
 
+AUDITED_DURABLE_TOOLS = {
+    "save_memory_tool",
+    "supersede_memory_tool",
+    "export_excel_tool",
+    "generate_html_report_tool",
+}
+
 
 def _get_artifacts_dir() -> Path:
     configured = getattr(settings, "artifacts_dir", None)
@@ -170,6 +177,8 @@ FORBIDDEN_SQL_KEYWORDS = {
 DANGEROUS_SQL_PATTERNS = [
     re.compile(r"\bFOR\s+(NO\s+KEY\s+)?(UPDATE|SHARE)\b", re.IGNORECASE),
     re.compile(r"\bagent_memory\b", re.IGNORECASE),
+    re.compile(r"\bagent_observability\b", re.IGNORECASE),
+    re.compile(r"\bagent_audit\b", re.IGNORECASE),
     re.compile(
         r"\b(pg_sleep|set_config|pg_terminate_backend|pg_cancel_backend|"
         r"pg_reload_conf|lo_import|lo_export|lo_unlink|dblink|dblink_exec)\s*\(",
@@ -296,7 +305,7 @@ class ExecutionContext(BaseModel):
     db_user: str = ""
     db_has_write_permissions: bool = True  # Fail-closed: asume escritura si no se verificó
 
-    # Pool separado con escritura exclusivo para agent_memory
+    # Pool separado con escritura exclusivo para agent_memory / observabilidad / auditoría
     write_db_pool: ConnectionPool | None = Field(default=None, exclude=True)
 
     skill_loaders: list[SkillLoader] = Field(default_factory=list, exclude=True)
@@ -314,8 +323,44 @@ class ExecutionContext(BaseModel):
     project_id: str = ""
     course_id: str = ""
 
+    # Observabilidad (fail-open) y auditoría de gobierno (append-only)
+    tracer: Any = Field(default=None, exclude=True)
+    audit_store: Any = Field(default=None, exclude=True)
+
     # Límite de bloques del reporte definido por la aplicación
     max_report_blocks: int | None = Field(default=None, ge=1)
+
+
+def _audit_tool_event(
+    context: ExecutionContext | None,
+    *,
+    event_type: str,
+    tool_name: str,
+    decision: str,
+    outcome: str,
+    risk_level: str | None = None,
+    details: dict[str, Any] | None = None,
+) -> None:
+    """Registra eventos de gobierno de tools si `audit_store` está configurado en el contexto."""
+    if context is None or context.audit_store is None:
+        return
+    trace_id = (
+        context.tracer.current_trace_id
+        if context.tracer is not None
+        else None
+    )
+    context.audit_store.record(
+        run_id=context.run_id,
+        session_id=context.session_id,
+        trace_id=trace_id,
+        actor=context.user_id,
+        event_type=event_type,
+        tool_name=tool_name,
+        decision=decision,
+        risk_level=risk_level,
+        outcome=outcome,
+        details=details or {},
+    )
 
 
 class ToolCall(BaseModel):
@@ -640,6 +685,19 @@ class ToolRegistry:
                 for item in policy.allowed_tools(self, context)
             }
             if tool.name not in visible:
+                _audit_tool_event(
+                    context,
+                    event_type="tool_unavailable_denied",
+                    tool_name=tool.name,
+                    decision="denied",
+                    outcome="blocked",
+                    risk_level="medium",
+                    details={
+                        "role": str(context.role),
+                        "kind": tool.kind,
+                        "arguments": call.arguments,
+                    },
+                )
                 return ToolResult(
                     ok=False,
                     content=f"Tool no disponible en este contexto: {tool.name}",
@@ -686,6 +744,19 @@ class ToolRegistry:
         if context is not None and policy is not None:
             denial = policy.authorize(context, tool, args)
             if denial:
+                _audit_tool_event(
+                    context,
+                    event_type="policy_denied",
+                    tool_name=tool.name,
+                    decision="denied",
+                    outcome="blocked",
+                    risk_level="high",
+                    details={
+                        "reason": denial,
+                        "kind": tool.kind,
+                        "arguments": args,
+                    },
+                )
                 return ToolResult(
                     ok=False,
                     content=denial,
@@ -776,6 +847,52 @@ class ToolRegistry:
                     "latency_ms": round(elapsed_ms, 2),
                     "idempotent": tool.idempotent,
                 }
+
+                if tool.name == "execute_query_tool":
+                    _audit_tool_event(
+                        context,
+                        event_type="sql_query_executed",
+                        tool_name=tool.name,
+                        decision="allowed",
+                        outcome="ok" if result.ok else "failed",
+                        risk_level="low",
+                        details={
+                            "sql_query": args.get("query", ""),
+                            "dataset_id": result.metadata.get("dataset_id"),
+                            "total_rows_fetched": result.metadata.get("total_rows_fetched"),
+                            "columns": result.metadata.get("columns"),
+                            "status": result.metadata.get("status"),
+                            "latency_ms": result.metadata.get("latency_ms"),
+                            "error_type": result.metadata.get("error_type"),
+                        },
+                    )
+
+                if tool.name in AUDITED_DURABLE_TOOLS:
+                    _audit_tool_event(
+                        context,
+                        event_type="durable_tool_executed",
+                        tool_name=tool.name,
+                        decision="allowed",
+                        outcome="ok" if result.ok else "failed",
+                        risk_level="low",
+                        details={
+                            k: result.metadata[k]
+                            for k in (
+                                "memory_id",
+                                "old_memory_id",
+                                "new_memory_id",
+                                "key",
+                                "excel_id",
+                                "report_id",
+                                "file_path",
+                                "rows_exported",
+                                "blocks_count",
+                                "error_type",
+                            )
+                            if k in result.metadata
+                        },
+                    )
+
                 return result
 
             except FuturesTimeout as exc:

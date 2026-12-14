@@ -12,6 +12,7 @@ DB_DIR = Path(__file__).resolve().parent / "db"
 DW_SCHEMA_SQL_PATH = DB_DIR / "schema.sql"
 DW_SEED_SQL_PATH = DB_DIR / "seed.sql"
 MEMORY_SCHEMA_SQL_PATH = DB_DIR / "memory_schema.sql"
+OBSERVABILITY_SCHEMA_SQL_PATH = DB_DIR / "observability_schema.sql"
 
 DW_SCHEMA = "northwind"
 DW_TABLES = ["sales", "product", "customer", "city", "state"]
@@ -19,6 +20,12 @@ DW_SEED_CHECK_TABLE = "sales"
 
 MEMORY_SCHEMA = "agent_memory"
 MEMORY_TABLES = ["memory", "conversations", "conversation_messages"]
+
+OBSERVABILITY_SCHEMA = "agent_observability"
+OBSERVABILITY_TABLES = ["traces", "spans", "scores", "eval_runs", "model_pricing"]
+
+AUDIT_SCHEMA = "agent_audit"
+AUDIT_TABLES = ["audit_events"]
 
 
 def _tables_exist(cursor, schema: str, tables: list[str]) -> bool:
@@ -139,7 +146,7 @@ def init_database() -> None:
             user=settings.db_user,
             password=settings.get_db_password(),
             port=settings.db_port,
-            options="-c search_path=northwind,agent_memory,public",
+            options="-c search_path=northwind,agent_memory,agent_observability,agent_audit,public",
         )
         conn.autocommit = False
 
@@ -152,13 +159,28 @@ def init_database() -> None:
             else:
                 _run_sql_file(cursor, MEMORY_SCHEMA_SQL_PATH, "schema de memoria")
 
-            # 2. Tablas del DW en schema `northwind`
+            # 2. Schemas de observabilidad y auditoría
+            obs_ready = _tables_exist(cursor, OBSERVABILITY_SCHEMA, OBSERVABILITY_TABLES)
+            audit_ready = _tables_exist(cursor, AUDIT_SCHEMA, AUDIT_TABLES)
+            if obs_ready and audit_ready:
+                logger.info(
+                    f"Las tablas en '{OBSERVABILITY_SCHEMA}' y '{AUDIT_SCHEMA}' ya existen. "
+                    "Se omite observability_schema.sql."
+                )
+            else:
+                _run_sql_file(
+                    cursor,
+                    OBSERVABILITY_SCHEMA_SQL_PATH,
+                    "schemas de observabilidad y auditoría",
+                )
+
+            # 3. Tablas del DW en schema `northwind`
             if _tables_exist(cursor, DW_SCHEMA, DW_TABLES):
                 logger.info(f"Las tablas en '{DW_SCHEMA}' ya existen. Se omite schema.sql.")
             else:
                 _run_sql_file(cursor, DW_SCHEMA_SQL_PATH, "DDL del DW")
 
-            # 3. Carga inicial del DW en schema `northwind`
+            # 4. Carga inicial del DW en schema `northwind`
             if _table_has_rows(cursor, DW_SCHEMA, DW_SEED_CHECK_TABLE):
                 logger.info(
                     f"La tabla '{DW_SCHEMA}.{DW_SEED_CHECK_TABLE}' ya tiene datos. Se omite seed.sql."
@@ -166,7 +188,7 @@ def init_database() -> None:
             else:
                 _run_sql_file(cursor, DW_SEED_SQL_PATH, "seed del DW")
 
-            # 4. Usuario de solo lectura para consultas analíticas (después de crear las tablas)
+            # 5. Usuario de solo lectura para consultas analíticas (solo northwind y public)
             _ensure_readonly_user(cursor, ro_user=ro_user, ro_password=ro_password)
 
         conn.commit()
@@ -181,6 +203,12 @@ def init_database() -> None:
             verify_cur.execute("SELECT COUNT(*) FROM agent_memory.conversations;")
             conv_count = verify_cur.fetchone()[0]
 
+            verify_cur.execute("SELECT COUNT(*) FROM agent_observability.traces;")
+            traces_count = verify_cur.fetchone()[0]
+
+            verify_cur.execute("SELECT COUNT(*) FROM agent_audit.audit_events;")
+            audit_count = verify_cur.fetchone()[0]
+
             verify_cur.execute(
                 "SELECT rolconfig FROM pg_catalog.pg_roles WHERE rolname = %s;",
                 (ro_user,),
@@ -189,9 +217,11 @@ def init_database() -> None:
             ro_config = ro_row[0] if ro_row and ro_row[0] else []
 
         summary_msg = (
-            f"OK | Inicialización completa: schema 'northwind' listo "
-            f"({sales_count} filas en sales), 'agent_memory' listo "
-            f"({memory_count} memorias, {conv_count} conversaciones) y rol '{ro_user}' configurado ({ro_config})."
+            f"OK | Inicialización completa: schema 'northwind' listo ({sales_count} filas en sales), "
+            f"'agent_memory' listo ({memory_count} memorias, {conv_count} conversaciones), "
+            f"'agent_observability' listo ({traces_count} trazas), "
+            f"'agent_audit' listo ({audit_count} eventos) "
+            f"y rol '{ro_user}' configurado ({ro_config})."
         )
         logger.info(summary_msg)
         print(summary_msg, flush=True)

@@ -364,6 +364,8 @@ def build_policy_context(
         write_db_pool=base_context.write_db_pool,
         memory_store=base_context.memory_store,
         skill_loaders=list(base_context.skill_loaders),
+        tracer=base_context.tracer,
+        audit_store=base_context.audit_store,
     )
 
 

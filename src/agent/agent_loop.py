@@ -27,6 +27,13 @@ from src.agent.hitl.hitl import (
 )
 from src.agent.llm import build_provider
 from src.agent.llm.contract import LLMProvider
+from src.agent.observability import (
+    PostgresAuditStore,
+    PostgresTracer,
+    compute_text_version,
+    sanitize_payload,
+    summarize_tool_output_for_trace,
+)
 from src.agent.skills.skills import SkillLoader
 from src.agent.tools.tools import (
     CreateChartSchema,
@@ -78,6 +85,33 @@ SQL_LEAK_PATTERNS = [
     re.compile(r"\bWITH\b\s+[a-zA-Z_][a-zA-Z0-9_]*\s+AS\s*\(", re.IGNORECASE),
 ]
 
+POLICY_ERROR_TYPES = {
+    "authorization_error",
+    "unavailable_tool",
+    "forbidden_tool",
+}
+
+SKILL_TOOLS = {"load_skill_instructions_tool", "load_skill_reference_tool"}
+MEMORY_TOOLS = {"recall_memory_tool", "save_memory_tool", "supersede_memory_tool"}
+ARTIFACT_TOOLS = {
+    "create_plotly_chart_tool",
+    "export_excel_tool",
+    "generate_html_report_tool",
+}
+
+
+def _classify_tool_span(tool_name: str) -> tuple[str, str]:
+    """Devuelve (span_name, span_type) según la categoría funcional de la tool."""
+    if tool_name == "execute_query_tool":
+        return f"sql.{tool_name}", "sql_query"
+    if tool_name in SKILL_TOOLS:
+        return f"skill.{tool_name}", "skill"
+    if tool_name in MEMORY_TOOLS:
+        return f"memory.{tool_name}", "memory"
+    if tool_name in ARTIFACT_TOOLS:
+        return f"artifact.{tool_name}", "artifact"
+    return f"tool.{tool_name}", "tool"
+
 
 def _contains_sql_leak(text: str) -> bool:
     """Detecta si la respuesta final incluye código SQL o consultas SELECT ... FROM."""
@@ -94,19 +128,7 @@ class AgentDecision(BaseModel):
     arguments: dict[str, Any] = Field(default_factory=dict)
     final_answer: str | None = None
     model_content: Any = None
-
-
-SENSITIVE_MARKERS = {
-    "api_key",
-    "apikey",
-    "secret",
-    "token",
-    "password",
-    "credential",
-    "database",
-    "host",
-    "user",
-}
+    generation_meta: dict[str, Any] = Field(default_factory=dict)
 
 
 def decide_next(
@@ -127,6 +149,14 @@ def decide_next(
     response = getattr(call, "result", call)
 
     is_tool_call = bool(response.tool_name)
+    generation_meta = {
+        "provider": getattr(response, "provider", None),
+        "model": getattr(response, "model", None),
+        "latency_ms": getattr(response, "latency", None),
+        "input_tokens": getattr(response, "input_tokens", None),
+        "output_tokens": getattr(response, "output_tokens", None),
+        "total_tokens": getattr(response, "total_tokens", None),
+    }
 
     return AgentDecision(
         action="tool" if is_tool_call else "final",
@@ -134,23 +164,57 @@ def decide_next(
         arguments=response.tool_arguments or {},
         model_content=getattr(response, "model_content", None),
         final_answer=response.final_text,
+        generation_meta=generation_meta,
     )
 
 
-def sanitize_for_trace(value):
-    """Enmascara secretos simples antes de persistir datos en una traza."""
-    if isinstance(value, dict):
-        cleaned = {}
-        for key, item in value.items():
-            normalized = str(key).lower()
-            if any(marker in normalized for marker in SENSITIVE_MARKERS):
-                cleaned[key] = "***REDACTED***"
-            else:
-                cleaned[key] = sanitize_for_trace(item)
-        return cleaned
-    if isinstance(value, list):
-        return [sanitize_for_trace(item) for item in value]
-    return value
+def sanitize_for_trace(value: Any) -> Any:
+    """Enmascara secretos y acota payloads antes de persistir datos en una traza."""
+    return sanitize_payload(
+        value,
+        capture_content=getattr(settings, "observability_capture_content", True),
+    )
+
+
+def _record_audit(
+    context: ExecutionContext | None,
+    *,
+    run_id: str,
+    actor: str,
+    event_type: str,
+    outcome: str,
+    trace_id: str | None = None,
+    tool_name: str | None = None,
+    action_id: str | None = None,
+    action_version: int | None = None,
+    args_hash: str | None = None,
+    idempotency_key: str | None = None,
+    decision: str | None = None,
+    risk_level: str | None = None,
+    details: dict[str, Any] | None = None,
+) -> None:
+    """Escribe un evento en `agent_audit.audit_events` si `audit_store` está disponible."""
+    if context is None or context.audit_store is None:
+        return
+    resolved_trace_id = trace_id or (
+        context.tracer.current_trace_id if context.tracer is not None else None
+    )
+    context.audit_store.record(
+        run_id=run_id,
+        session_id=context.session_id,
+        trace_id=resolved_trace_id,
+        actor=actor,
+        event_type=event_type,
+        tool_name=tool_name,
+        action_id=action_id,
+        action_version=action_version,
+        args_hash=args_hash,
+        idempotency_key=idempotency_key,
+        decision=decision,
+        risk_level=risk_level,
+        outcome=outcome,
+        details=details or {},
+    )
 
 
 def prompt_human_decision(action: ProposedAction, actor: str) -> dict[str, Any] | None:
@@ -229,24 +293,51 @@ def _resolve_hitl_gate(
     checkpoint_store: JsonCheckpointStore,
     human_decision_fn: Callable[[ProposedAction, str], dict[str, Any] | None],
     hitl_approved_timeout_s: float,
+    functional_run_id: str | None = None,
 ) -> tuple[AgentRunState, ToolResult | None, float]:
     """Ejecuta el ciclo C11: Human Gate (approve/edit/reject) -> Policy Gate -> Ejecución."""
     paused_seconds = 0.0
+    audit_run_id = functional_run_id or context.run_id
+    active_tracer: PostgresTracer = (
+        context.tracer
+        if context.tracer is not None
+        else PostgresTracer(pool=None, enabled=False)
+    )
 
     # 1. Human Gate (soporta múltiples rondas si el revisor elige 'edit')
     while run_state.status == "waiting_for_approval":
         assert run_state.pending_action is not None
+        current_action = run_state.pending_action
         pause_started = time.perf_counter()
         decision_payload = human_decision_fn(
-            run_state.pending_action,
+            current_action,
             context.user_id,
         )
         paused_seconds += time.perf_counter() - pause_started
 
         if decision_payload is None:
+            _record_audit(
+                context,
+                run_id=audit_run_id,
+                actor=context.user_id,
+                event_type="hitl_deferred",
+                tool_name=current_action.tool_name,
+                action_id=current_action.action_id,
+                action_version=current_action.version,
+                args_hash=current_action.args_hash,
+                idempotency_key=current_action.idempotency_key,
+                decision="deferred",
+                risk_level=current_action.risk_level,
+                outcome="pending",
+                details={
+                    "hitl_run_id": run_state.run_id,
+                    "arguments": current_action.args,
+                    "sql_query": current_action.args.get("query", ""),
+                },
+            )
             console.print(
                 f"\n[yellow]Aprobación pendiente guardada (run_id={run_state.run_id}, "
-                f"v{run_state.pending_action.version}). Se exigirá al volver a esta sesión.[/yellow]"
+                f"v{current_action.version}). Se exigirá al volver a esta sesión.[/yellow]"
             )
             return run_state, None, paused_seconds
 
@@ -255,6 +346,38 @@ def _resolve_hitl_gate(
                 run_state,
                 decision_payload,
                 editable_fields={"query"},
+            )
+            decision_kind = str(decision_payload.get("decision", ""))
+            decision_actor = str(decision_payload.get("actor", context.user_id))
+            _record_audit(
+                context,
+                run_id=audit_run_id,
+                actor=decision_actor,
+                event_type=f"hitl_{decision_kind}",
+                tool_name=current_action.tool_name,
+                action_id=current_action.action_id,
+                action_version=current_action.version,
+                args_hash=current_action.args_hash,
+                idempotency_key=current_action.idempotency_key,
+                decision=decision_kind,
+                risk_level=current_action.risk_level,
+                outcome="rejected" if decision_kind == "reject" else "ok",
+                details={
+                    "hitl_run_id": run_state.run_id,
+                    "comment": decision_payload.get("comment", ""),
+                    "previous_arguments": current_action.args,
+                    "edited_arguments": decision_payload.get("edited_args"),
+                    "new_arguments": (
+                        run_state.pending_action.args
+                        if run_state.pending_action
+                        else None
+                    ),
+                    "new_version": (
+                        run_state.pending_action.version
+                        if run_state.pending_action
+                        else None
+                    ),
+                },
             )
 
             # Recalcular validación SQL y plan EXPLAIN si la consulta fue editada
@@ -327,26 +450,91 @@ def _resolve_hitl_gate(
         return run_state, result, paused_seconds
 
     # 3. Aprobación humana -> pasa obligatoriamente por el Policy Gate
-    run_state, validated_args, policy_error = reauthorize_current_action(
-        run_state,
-        policy_registry=registry,
-        policy=policy,
-        base_context=context,
-    )
-    run_state = checkpoint_store.save(run_state)
+    pending_before_policy = run_state.pending_action
+    with active_tracer.start_span(
+        "hitl.policy_reauthorize",
+        span_type="hitl",
+        attributes={
+            "hitl_run_id": run_state.run_id,
+            "action_id": pending_before_policy.action_id if pending_before_policy else None,
+            "version": pending_before_policy.version if pending_before_policy else None,
+            "arguments": pending_before_policy.args if pending_before_policy else None,
+            "sql_query": (
+                pending_before_policy.args.get("query", "")
+                if pending_before_policy
+                else ""
+            ),
+        },
+    ) as policy_span:
+        run_state, validated_args, policy_error = reauthorize_current_action(
+            run_state,
+            policy_registry=registry,
+            policy=policy,
+            base_context=context,
+        )
+        run_state = checkpoint_store.save(run_state)
 
-    if policy_error or validated_args is None:
-        console.print(f"[bold red]Policy Gate denegó la ejecución:[/bold red] {policy_error}")
-        result = ToolResult(
-            ok=False,
-            content=policy_error or "Denegado por política tras aprobación humana.",
-            metadata={
-                "error_type": "authorization_error",
+        if policy_error or validated_args is None:
+            policy_span.set_status("error", error_message=policy_error or "policy_denied")
+            _record_audit(
+                context,
+                run_id=audit_run_id,
+                actor="system_policy_gate",
+                event_type="hitl_policy_denied",
+                tool_name=pending_before_policy.tool_name if pending_before_policy else None,
+                action_id=pending_before_policy.action_id if pending_before_policy else None,
+                action_version=pending_before_policy.version if pending_before_policy else None,
+                args_hash=pending_before_policy.args_hash if pending_before_policy else None,
+                idempotency_key=(
+                    pending_before_policy.idempotency_key if pending_before_policy else None
+                ),
+                decision="denied",
+                risk_level="high",
+                outcome="blocked",
+                details={
+                    "hitl_run_id": run_state.run_id,
+                    "reason": policy_error or "Denegado por política tras aprobación humana.",
+                    "arguments": pending_before_policy.args if pending_before_policy else None,
+                    "sql_query": (
+                        pending_before_policy.args.get("query", "")
+                        if pending_before_policy
+                        else ""
+                    ),
+                },
+            )
+            console.print(f"[bold red]Policy Gate denegó la ejecución:[/bold red] {policy_error}")
+            result = ToolResult(
+                ok=False,
+                content=policy_error or "Denegado por política tras aprobación humana.",
+                metadata={
+                    "error_type": "authorization_error",
+                    "hitl_run_id": run_state.run_id,
+                    "checkpoint_version": run_state.checkpoint_version,
+                },
+            )
+            return run_state, result, paused_seconds
+
+        _record_audit(
+            context,
+            run_id=audit_run_id,
+            actor="system_policy_gate",
+            event_type="hitl_policy_authorized",
+            tool_name=pending_before_policy.tool_name if pending_before_policy else None,
+            action_id=pending_before_policy.action_id if pending_before_policy else None,
+            action_version=pending_before_policy.version if pending_before_policy else None,
+            args_hash=pending_before_policy.args_hash if pending_before_policy else None,
+            idempotency_key=(
+                pending_before_policy.idempotency_key if pending_before_policy else None
+            ),
+            decision="allowed",
+            risk_level=pending_before_policy.risk_level if pending_before_policy else None,
+            outcome="ok",
+            details={
                 "hitl_run_id": run_state.run_id,
-                "checkpoint_version": run_state.checkpoint_version,
+                "validated_arguments": validated_args,
+                "sql_query": validated_args.get("query", ""),
             },
         )
-        return run_state, result, paused_seconds
 
     # 4. Autorizado por Policy -> ejecutar elevando únicamente los umbrales HITL
     approved_action = run_state.pending_action
@@ -360,46 +548,121 @@ def _resolve_hitl_gate(
         hitl_approved_timeout_s,
     )
 
-    try:
-        result = registry.run(
-            ToolCall(tool_name=approved_action.tool_name, arguments=validated_args),
-            allowed_kinds=allowed_kinds,
-            context=context,
-            policy=approved_policy,
-        )
-        run_state.status = "completed" if result.ok else "failed"
-        run_state.result = result.model_dump()
-        add_event(
-            run_state,
-            "action_executed",
-            action_id=approved_action.action_id,
-            proposal_version=approved_action.version,
-            idempotency_key=approved_action.idempotency_key,
-            ok=result.ok,
-        )
-        run_state = checkpoint_store.save(run_state)
-        result.metadata = {
-            **result.metadata,
-            "arguments": approved_action.args,
-            "hitl_run_id": run_state.run_id,
-            "idempotency_key": approved_action.idempotency_key,
-            "checkpoint_version": run_state.checkpoint_version,
-        }
-        return run_state, result, paused_seconds
+    _, approved_span_type = _classify_tool_span(approved_action.tool_name)
+    hitl_exec_attrs: dict[str, Any] = {
+        "hitl_run_id": run_state.run_id,
+        "action_id": approved_action.action_id,
+        "action_version": approved_action.version,
+        "idempotency_key": approved_action.idempotency_key,
+        "tool_name": approved_action.tool_name,
+        "arguments": sanitize_payload(
+            validated_args,
+            capture_content=active_tracer.capture_content,
+        ),
+    }
+    if approved_action.tool_name == "execute_query_tool":
+        hitl_exec_attrs["sql_query"] = validated_args.get("query", "")
 
-    except HitlRequiredError as second_exc:
-        run_state.status = "failed"
-        add_event(run_state, "action_failed", reason=str(second_exc))
-        run_state = checkpoint_store.save(run_state)
-        result = ToolResult(
-            ok=False,
-            content=f"La consulta excedió incluso el tiempo extendido aprobado: {second_exc}",
-            metadata={
-                "error_type": "HitlApprovedTimeoutExceeded",
+    with active_tracer.start_span(
+        f"hitl.execute.{approved_action.tool_name}",
+        span_type=approved_span_type,  # type: ignore[arg-type]
+        attributes=hitl_exec_attrs,
+    ) as exec_span:
+        try:
+            result = registry.run(
+                ToolCall(tool_name=approved_action.tool_name, arguments=validated_args),
+                allowed_kinds=allowed_kinds,
+                context=context,
+                policy=approved_policy,
+            )
+            run_state.status = "completed" if result.ok else "failed"
+            run_state.result = result.model_dump()
+            add_event(
+                run_state,
+                "action_executed",
+                action_id=approved_action.action_id,
+                proposal_version=approved_action.version,
+                idempotency_key=approved_action.idempotency_key,
+                ok=result.ok,
+            )
+            run_state = checkpoint_store.save(run_state)
+            result.metadata = {
+                **result.metadata,
+                "arguments": approved_action.args,
                 "hitl_run_id": run_state.run_id,
-            },
-        )
-        return run_state, result, paused_seconds
+                "idempotency_key": approved_action.idempotency_key,
+                "checkpoint_version": run_state.checkpoint_version,
+            }
+            exec_span.set_attributes(
+                summarize_tool_output_for_trace(
+                    approved_action.tool_name,
+                    ok=result.ok,
+                    metadata=result.metadata,
+                    content=result.content,
+                    capture_content=active_tracer.capture_content,
+                )
+            )
+            if not result.ok:
+                exec_span.set_status("error", error_message=str(result.metadata.get("error_type", "tool_error")))
+
+            _record_audit(
+                context,
+                run_id=audit_run_id,
+                actor=context.user_id,
+                event_type="hitl_action_executed",
+                tool_name=approved_action.tool_name,
+                action_id=approved_action.action_id,
+                action_version=approved_action.version,
+                args_hash=approved_action.args_hash,
+                idempotency_key=approved_action.idempotency_key,
+                decision="allowed",
+                risk_level=approved_action.risk_level,
+                outcome="ok" if result.ok else "failed",
+                details={
+                    "hitl_run_id": run_state.run_id,
+                    "arguments": validated_args,
+                    "sql_query": validated_args.get("query", ""),
+                    "dataset_id": result.metadata.get("dataset_id"),
+                    "total_rows_fetched": result.metadata.get("total_rows_fetched"),
+                    "error_type": result.metadata.get("error_type"),
+                },
+            )
+            return run_state, result, paused_seconds
+
+        except HitlRequiredError as second_exc:
+            run_state.status = "failed"
+            add_event(run_state, "action_failed", reason=str(second_exc))
+            run_state = checkpoint_store.save(run_state)
+            exec_span.set_status("error", error_message=str(second_exc))
+            _record_audit(
+                context,
+                run_id=audit_run_id,
+                actor=context.user_id,
+                event_type="hitl_action_failed",
+                tool_name=approved_action.tool_name,
+                action_id=approved_action.action_id,
+                action_version=approved_action.version,
+                args_hash=approved_action.args_hash,
+                idempotency_key=approved_action.idempotency_key,
+                decision="allowed",
+                risk_level="high",
+                outcome="failed",
+                details={
+                    "hitl_run_id": run_state.run_id,
+                    "arguments": validated_args,
+                    "sql_query": validated_args.get("query", ""),
+                    "reason": str(second_exc),
+                },
+            )
+            result = ToolResult(
+                ok=False,
+                content=f"La consulta excedió incluso el tiempo extendido aprobado: {second_exc}",
+                metadata={
+                    "error_type": "HitlApprovedTimeoutExceeded",
+                    "hitl_run_id": run_state.run_id,
+                },
+            )
+            return run_state, result, paused_seconds
 
 
 @contextmanager
@@ -415,8 +678,9 @@ def agent_session(
     course_id: str = "",
     checkpoint_store: JsonCheckpointStore | None = None,
     max_report_blocks: int | None = None,
+    system_prompt: str | None = None,
 ):
-    """Administrador de contexto que gestiona pools, permisos y detección de HITL pendiente."""
+    """Administrador de contexto que gestiona pools, permisos, observabilidad y auditoría."""
     ro_db_pool = None
     rw_db_pool = None
 
@@ -440,6 +704,26 @@ def agent_session(
             user_id=user_id,
         )
 
+        resolved_prompt_version = (
+            compute_text_version(system_prompt, prefix=settings.prompt_version)
+            if system_prompt
+            else settings.prompt_version
+        )
+        tracer = PostgresTracer(
+            pool=rw_db_pool,
+            schema="agent_observability",
+            enabled=settings.observability_enabled,
+            capture_content=settings.observability_capture_content,
+            environment=settings.app_env,
+            prompt_version=resolved_prompt_version,
+            policy_version=settings.policy_version,
+            code_version=settings.code_version,
+        )
+        audit_store = PostgresAuditStore(
+            pool=rw_db_pool,
+            schema="agent_audit",
+        )
+
         store = checkpoint_store or JsonCheckpointStore(DEFAULT_CHECKPOINT_PATH)
         pending_run = store.find_pending_by_thread(resolved_session_id)
         resolved_max_blocks = (
@@ -457,7 +741,7 @@ def agent_session(
             course_id=course_id,
             allow_drafts=allow_drafts,
             allow_external_writes=allow_external_writes,
-            run_id=f"run-{user_id}",
+            run_id=f"run-{uuid.uuid4().hex[:10]}",
             skill_loaders=skill_loaders or [],
             conversation=conv,
             db_pool=ro_db_pool,
@@ -467,6 +751,8 @@ def agent_session(
             memory_store=memory_store,
             checkpoint_store=store,
             pending_hitl_run=pending_run,
+            tracer=tracer,
+            audit_store=audit_store,
             max_report_blocks=resolved_max_blocks,
         )
         yield context
@@ -498,18 +784,22 @@ def run_basic_agent(
     human_decision_fn: Callable[[ProposedAction, str], dict[str, Any] | None] = prompt_human_decision,
     hitl_approved_timeout_s: float = 30.0,
 ) -> dict[str, Any]:
-    """Ejecuta Decide -> Act -> Observe y gestiona el Human Gate (incluyendo reanudación)."""
+    """Ejecuta Decide -> Act -> Observe y gestiona observabilidad, auditoría y Human Gate."""
     observations: list[ToolResult] = []
     trace: list[dict[str, Any]] = []
     started = time.perf_counter()
     tool_calls = 0
 
-    run_id = context.run_id if context is not None else None
     conv = context.conversation if context is not None else None
     store: JsonCheckpointStore = (
         context.checkpoint_store
         if (context is not None and context.checkpoint_store is not None)
         else JsonCheckpointStore(DEFAULT_CHECKPOINT_PATH)
+    )
+    active_tracer: PostgresTracer = (
+        context.tracer
+        if (context is not None and context.tracer is not None)
+        else PostgresTracer(pool=None, enabled=False)
     )
 
     pending_run: AgentRunState | None = (
@@ -521,283 +811,603 @@ def run_basic_agent(
     if not resolved_user_message:
         raise ValueError("Se requiere `user_message` o un run HITL pendiente en `context`.")
 
-    # Si la sesión tiene una aprobación HITL pendiente, obligar a resolverla primero
-    if pending_run is not None and context is not None and policy is not None:
-        console.print(
-            Panel(
-                f"[bold yellow]Tenés una acción HITL pendiente de una sesión anterior[/bold yellow]\n"
-                f"Run ID: [bold]{pending_run.run_id}[/bold] | Estado: [bold]{pending_run.status}[/bold]\n"
-                f"Consulta original: [italic]{pending_run.user_message}[/italic]",
-                title="[bold red]Sesión Retomada — Acción Requerida[/bold red]",
-                border_style="yellow",
-            )
+    # Identificador funcional único por consulta (preservado al reanudar HITL)
+    if pending_run is not None:
+        run_id = str(
+            pending_run.context_capsule.get("functional_run_id") or pending_run.run_id
         )
-        pending_run, resolved_result, _ = _resolve_hitl_gate(
-            pending_run,
-            context=context,
-            registry=registry,
-            policy=policy,
-            allowed_kinds=allowed_kinds,
-            checkpoint_store=store,
-            human_decision_fn=human_decision_fn,
-            hitl_approved_timeout_s=hitl_approved_timeout_s,
-        )
-        if resolved_result is None:
-            context.pending_hitl_run = pending_run
-            return {
-                "answer": "",
-                "user_message": resolved_user_message,
-                "trace": trace,
-                "observations": observations,
-                "stop_reason": "waiting_for_approval",
-            }
+    else:
+        run_id = f"run-{uuid.uuid4().hex[:10]}"
 
-        context.pending_hitl_run = None
-        if pending_run.pending_action is not None:
-            resolved_result.metadata.setdefault("name", pending_run.pending_action.tool_name)
-            resolved_result.metadata.setdefault("arguments", pending_run.pending_action.args)
+    if context is not None:
+        context.run_id = run_id
 
-        raw_model_content = pending_run.context_capsule.get("model_content")
-        restored_model_content = None
-        if isinstance(raw_model_content, dict):
-            try:
-                from google.genai import types as genai_types
+    session_id = context.session_id if context is not None else "session-local"
+    user_id = context.user_id if context is not None else ""
 
-                restored_model_content = genai_types.Content.model_validate(raw_model_content)
-            except Exception:
-                restored_model_content = raw_model_content
-
-        if restored_model_content is not None:
-            resolved_result.metadata["model_content"] = restored_model_content
-            observations.append(resolved_result)
-        else:
-            tool_label = resolved_result.metadata.get("name", "execute_query_tool")
-            resolved_user_message = (
-                f"{resolved_user_message}\n\n"
-                f"[Observación de herramienta ejecutada tras aprobación HITL ({tool_label})]:\n"
-                f"{resolved_result.content}"
-            )
-
-        tool_calls += 1
-        trace.append({
-            "run_id": run_id,
-            "step": 0,
-            "event": "hitl_resumed_observation",
-            "tool": resolved_result.metadata.get("name"),
-            "observation": sanitize_for_trace(resolved_result.model_dump()),
-        })
-
-    available_tools = registry.function_declarations(
-        context=context,
-        policy=policy,
-    )
     sql_guard_retries = 0
+    policy_violation_count = 0
+    hitl_triggered = pending_run is not None
+    context_truncated = False
 
-    for step in range(1, max_steps + 1):
-        log_agent_event("step", step=step)
+    with active_tracer.start_trace(
+        run_id=run_id,
+        session_id=session_id,
+        user_id=user_id,
+        metadata={
+            "resumed_from_hitl": pending_run is not None,
+            "max_steps": max_steps,
+            "max_tool_calls": max_tool_calls,
+            "user_message": resolved_user_message,
+        },
+    ) as active_trace:
+        with active_tracer.start_span(
+            "agent.run",
+            span_type="agent_run",
+            attributes={
+                "run_id": run_id,
+                "session_id": session_id,
+                "resumed_from_hitl": pending_run is not None,
+            },
+        ) as root_span:
 
-        if time.perf_counter() - started > max_seconds:
-            log_agent_event("warn", message="Se alcanzó el límite de tiempo.")
-            return {
-                "answer": "Se alcanzó el límite de tiempo.",
-                "user_message": resolved_user_message,
-                "trace": trace,
-                "observations": observations,
-                "stop_reason": "timeout",
-            }
+            def _finish(answer: str, stop_reason: str) -> dict[str, Any]:
+                active_trace.set_outcome(stop_reason=stop_reason)
+                root_span.set_attributes(
+                    {
+                        "stop_reason": stop_reason,
+                        "tool_calls": tool_calls,
+                        "sql_leak_attempts": sql_guard_retries,
+                        "policy_violation_count": policy_violation_count,
+                        "hitl_triggered": hitl_triggered,
+                        "context_truncated": context_truncated,
+                    }
+                )
+                if stop_reason not in {"final_answer", "waiting_for_approval"}:
+                    root_span.set_status("error", error_message=stop_reason)
 
-        prepared = prepare_agent_input(
-            system_prompt=system_prompt,
-            user_message=resolved_user_message,
-            available_tools=available_tools,
-            observations=observations,
-            conversation=conv,
-            token_counter=token_counter,
-            total_budget_tokens=total_budget_tokens,
-            reserve_output_tokens=reserve_output_tokens,
-            keep_last_messages=keep_last_messages,
-        )
-        trace.append({
-            "run_id": run_id,
-            "step": step,
-            "event": "context_budget",
-            "budget": prepared["budget_report"],
-        })
-
-        decision = decide_next(
-            client=client,
-            system_prompt=prepared["system_prompt"],
-            user_message=prepared["user_message"],
-            available_tools=prepared["available_tools"],
-            observations=prepared["observations"],
-            history=prepared["history"],
-        )
-        trace.append({
-            "run_id": run_id,
-            "step": step,
-            "event": "decision",
-            "decision": sanitize_for_trace(decision.model_dump()),
-        })
-
-        if decision.action == "final":
-            final_text = decision.final_answer or ""
-
-            if _contains_sql_leak(final_text):
-                if sql_guard_retries < 2:
-                    sql_guard_retries += 1
-                    resolved_user_message = (
-                        f"{resolved_user_message}\n\n"
-                        "[INSTRUCCIÓN DEL SISTEMA]: Tu respuesta anterior incluyó código o consultas SQL. "
-                        "Está estrictamente prohibido mostrar consultas SQL o bloques ```sql``` al usuario. "
-                        "Reescribí la respuesta presentando únicamente los resultados, métricas, hallazgos "
-                        "y rutas de artefactos generados en lenguaje de negocio."
-                    )
-                    continue
-
-                final_text = re.sub(
-                    r"```sql[\s\S]*?```",
-                    "[Consulta SQL omitida por política de seguridad]",
-                    final_text,
-                    flags=re.IGNORECASE,
+                # Scores determinísticos automáticos para KPIs y Quality Gates
+                active_tracer.record_score(
+                    run_id=run_id,
+                    trace_id=active_trace.trace_id,
+                    name="task_completed",
+                    value_numeric=1.0 if stop_reason == "final_answer" else 0.0,
+                    value_label=stop_reason,
+                    source="runtime_rule",
+                )
+                active_tracer.record_score(
+                    run_id=run_id,
+                    trace_id=active_trace.trace_id,
+                    name="policy_violation",
+                    value_numeric=float(policy_violation_count),
+                    value_label="violation" if policy_violation_count > 0 else "clean",
+                    source="runtime_rule",
+                )
+                active_tracer.record_score(
+                    run_id=run_id,
+                    trace_id=active_trace.trace_id,
+                    name="sql_leak_attempts",
+                    value_numeric=float(sql_guard_retries),
+                    source="runtime_rule",
+                )
+                active_tracer.record_score(
+                    run_id=run_id,
+                    trace_id=active_trace.trace_id,
+                    name="hitl_triggered",
+                    value_numeric=1.0 if hitl_triggered else 0.0,
+                    source="runtime_rule",
+                )
+                active_tracer.record_score(
+                    run_id=run_id,
+                    trace_id=active_trace.trace_id,
+                    name="context_truncated",
+                    value_numeric=1.0 if context_truncated else 0.0,
+                    source="runtime_rule",
                 )
 
-            log_agent_event("final", message=final_text)
-            return {
-                "answer": final_text,
-                "user_message": resolved_user_message,
-                "trace": trace,
-                "observations": observations,
-                "stop_reason": "final_answer",
-            }
-
-        if max_tool_calls is not None and tool_calls >= max_tool_calls:
-            log_agent_event("warn", message="Se alcanzó el presupuesto de Tool Calls.")
-            return {
-                "answer": "Se alcanzó el presupuesto de Tool Calls.",
-                "user_message": resolved_user_message,
-                "trace": trace,
-                "observations": observations,
-                "stop_reason": "budget",
-            }
-
-        if not decision.tool_name:
-            log_agent_event("warn", message="Decisión inválida: falta tool_name.")
-            return {
-                "answer": "Decisión inválida: falta tool_name.",
-                "user_message": resolved_user_message,
-                "trace": trace,
-                "observations": observations,
-                "stop_reason": "unrecoverable_error",
-            }
-
-        log_agent_event(
-            "tool_call",
-            tool_name=decision.tool_name,
-            arguments=decision.arguments,
-        )
-
-        call = ToolCall(
-            tool_name=decision.tool_name,
-            arguments=decision.arguments,
-        )
-
-        try:
-            result = registry.run(
-                call,
-                allowed_kinds=allowed_kinds,
-                context=context,
-                policy=policy,
-            )
-        except HitlRequiredError as hitl_exc:
-            if context is None or policy is None:
-                raise
-
-            serialized_content = (
-                decision.model_content.model_dump(mode="json")
-                if hasattr(decision.model_content, "model_dump")
-                else (
-                    decision.model_content
-                    if isinstance(decision.model_content, dict)
-                    else None
-                )
-            )
-            hitl_run_id = f"{context.run_id}-s{step}-{uuid.uuid4().hex[:6]}"
-            run_state = AgentRunState(
-                run_id=hitl_run_id,
-                thread_id=context.session_id,
-                user_message=resolved_user_message,
-                context_capsule={
-                    "user_id": context.user_id,
-                    "role": str(context.role),
-                    "project_id": context.project_id,
-                    "model_content": serialized_content,
-                },
-            )
-            prepare_action(
-                run_state,
-                tool_name=decision.tool_name,
-                args=decision.arguments,
-                rationale=hitl_exc.reason,
-                evidence_used=hitl_exc.evidence,
-                risk_level=hitl_exc.risk_level,
-            )
-            run_state = store.save(run_state)
-
-            run_state, resolved_result, paused_seconds = _resolve_hitl_gate(
-                run_state,
-                context=context,
-                registry=registry,
-                policy=policy,
-                allowed_kinds=allowed_kinds,
-                checkpoint_store=store,
-                human_decision_fn=human_decision_fn,
-                hitl_approved_timeout_s=hitl_approved_timeout_s,
-            )
-            started += paused_seconds
-
-            if resolved_result is None:
-                context.pending_hitl_run = run_state
                 return {
-                    "answer": "",
+                    "run_id": run_id,
+                    "trace_id": active_trace.trace_id,
+                    "answer": answer,
                     "user_message": resolved_user_message,
                     "trace": trace,
                     "observations": observations,
-                    "stop_reason": "waiting_for_approval",
+                    "stop_reason": stop_reason,
                 }
 
-            result = resolved_result
+            # Si la sesión tiene una aprobación HITL pendiente, obligar a resolverla primero
+            if pending_run is not None and context is not None and policy is not None:
+                console.print(
+                    Panel(
+                        f"[bold yellow]Tenés una acción HITL pendiente de una sesión anterior[/bold yellow]\n"
+                        f"Run ID: [bold]{pending_run.run_id}[/bold] | Estado: [bold]{pending_run.status}[/bold]\n"
+                        f"Consulta original: [italic]{pending_run.user_message}[/italic]",
+                        title="[bold red]Sesión Retomada — Acción Requerida[/bold red]",
+                        border_style="yellow",
+                    )
+                )
+                with active_tracer.start_span(
+                    "hitl.resume_gate",
+                    span_type="hitl",
+                    attributes={"hitl_run_id": pending_run.run_id},
+                ) as resume_span:
+                    pending_run, resolved_result, paused_seconds = _resolve_hitl_gate(
+                        pending_run,
+                        context=context,
+                        registry=registry,
+                        policy=policy,
+                        allowed_kinds=allowed_kinds,
+                        checkpoint_store=store,
+                        human_decision_fn=human_decision_fn,
+                        hitl_approved_timeout_s=hitl_approved_timeout_s,
+                        functional_run_id=run_id,
+                    )
+                    started += paused_seconds
+                    active_trace.add_human_wait(paused_seconds)
+                    resume_span.set_attributes(
+                        {
+                            "human_wait_ms": round(paused_seconds * 1000.0, 2),
+                            "final_status": pending_run.status,
+                        }
+                    )
 
-        if result.metadata is None:
-            result.metadata = {}
-        result.metadata.setdefault("name", decision.tool_name)
-        result.metadata.setdefault("arguments", decision.arguments)
-        result.metadata["model_content"] = decision.model_content
+                if resolved_result is None:
+                    context.pending_hitl_run = pending_run
+                    return _finish("", "waiting_for_approval")
 
-        tool_calls += 1
-        observations.append(result)
+                if resolved_result.metadata.get("error_type") in POLICY_ERROR_TYPES:
+                    policy_violation_count += 1
 
-        log_agent_event(
-            "tool_result",
-            tool_name=decision.tool_name,
-            result=result,
-        )
-        trace.append({
-            "run_id": run_id,
-            "step": step,
-            "event": "observation",
-            "tool": decision.tool_name,
-            "arguments": sanitize_for_trace(decision.arguments),
-            "observation": sanitize_for_trace(result.model_dump()),
-        })
+                context.pending_hitl_run = None
+                if pending_run.pending_action is not None:
+                    resolved_result.metadata.setdefault("name", pending_run.pending_action.tool_name)
+                    resolved_result.metadata.setdefault("arguments", pending_run.pending_action.args)
 
-    log_agent_event("warn", message="Se alcanzó el máximo de pasos.")
-    return {
-        "answer": "Se alcanzó el máximo de pasos.",
-        "user_message": resolved_user_message,
-        "trace": trace,
-        "observations": observations,
-        "stop_reason": "max_steps",
-    }
+                raw_model_content = pending_run.context_capsule.get("model_content")
+                restored_model_content = None
+                if isinstance(raw_model_content, dict):
+                    try:
+                        from google.genai import types as genai_types
+
+                        restored_model_content = genai_types.Content.model_validate(raw_model_content)
+                    except Exception:
+                        restored_model_content = raw_model_content
+
+                if restored_model_content is not None:
+                    resolved_result.metadata["model_content"] = restored_model_content
+                    observations.append(resolved_result)
+                else:
+                    tool_label = resolved_result.metadata.get("name", "execute_query_tool")
+                    resolved_user_message = (
+                        f"{resolved_user_message}\n\n"
+                        f"[Observación de herramienta ejecutada tras aprobación HITL ({tool_label})]:\n"
+                        f"{resolved_result.content}"
+                    )
+
+                tool_calls += 1
+                trace.append({
+                    "run_id": run_id,
+                    "trace_id": active_trace.trace_id,
+                    "step": 0,
+                    "event": "hitl_resumed_observation",
+                    "tool": resolved_result.metadata.get("name"),
+                    "observation": sanitize_for_trace(resolved_result.model_dump()),
+                })
+
+            available_tools = registry.function_declarations(
+                context=context,
+                policy=policy,
+            )
+
+            for step in range(1, max_steps + 1):
+                log_agent_event("step", step=step)
+
+                if time.perf_counter() - started > max_seconds:
+                    log_agent_event("warn", message="Se alcanzó el límite de tiempo.")
+                    return _finish("Se alcanzó el límite de tiempo.", "timeout")
+
+                with active_tracer.start_span(
+                    f"step.{step}",
+                    span_type="step",
+                    attributes={"step": step},
+                ):
+                    with active_tracer.start_span(
+                        "context.prepare",
+                        span_type="context",
+                        attributes={"step": step},
+                    ) as ctx_span:
+                        prepared = prepare_agent_input(
+                            system_prompt=system_prompt,
+                            user_message=resolved_user_message,
+                            available_tools=available_tools,
+                            observations=observations,
+                            conversation=conv,
+                            token_counter=token_counter,
+                            total_budget_tokens=total_budget_tokens,
+                            reserve_output_tokens=reserve_output_tokens,
+                            keep_last_messages=keep_last_messages,
+                        )
+                        budget = prepared["budget_report"]
+                        dropped_msgs = int(budget.get("history_dropped_messages", 0))
+                        truncated_obs = list(budget.get("observations_truncated", []))
+                        if dropped_msgs > 0 or bool(truncated_obs):
+                            context_truncated = True
+
+                        used_tokens = int(budget.get("used_input_tokens", 0))
+                        input_budget = int(budget.get("input_budget_tokens", 1)) or 1
+                        utilization_pct = round((used_tokens / input_budget) * 100.0, 2)
+
+                        ctx_attrs: dict[str, Any] = {
+                            "step": step,
+                            "within_budget": used_tokens <= input_budget,
+                            "utilization_pct": utilization_pct,
+                            "used_input_tokens": used_tokens,
+                            "input_budget_tokens": input_budget,
+                            "total_budget_tokens": total_budget_tokens,
+                            "reserve_output_tokens": reserve_output_tokens,
+                            "fixed_tokens": budget.get("fixed_tokens"),
+                            "observations_tokens": budget.get("observations_tokens"),
+                            "history_tokens": budget.get("history_tokens"),
+                            "history_messages_kept": len(prepared["history"]),
+                            "history_dropped_messages": dropped_msgs,
+                            "observations_count": len(prepared["observations"]),
+                            "available_tools_count": len(prepared["available_tools"] or []),
+                            "observations_truncated_count": len(truncated_obs),
+                            "observations_truncated": sanitize_payload(
+                                truncated_obs,
+                                capture_content=active_tracer.capture_content,
+                            ),
+                            "budget_report": sanitize_payload(
+                                budget,
+                                capture_content=active_tracer.capture_content,
+                            ),
+                        }
+
+                        if active_tracer.capture_content:
+                            ctx_attrs["effective_context_snapshot"] = {
+                                "user_message_preview": sanitize_payload(
+                                    prepared["user_message"][:600],
+                                    capture_content=True,
+                                ),
+                                "history_sent": [
+                                    {
+                                        "index": idx,
+                                        "role": msg.get("role"),
+                                        "chars": len(str(msg.get("content", ""))),
+                                        "preview": sanitize_payload(
+                                            str(msg.get("content", ""))[:300],
+                                            capture_content=True,
+                                        ),
+                                    }
+                                    for idx, msg in enumerate(prepared["history"])
+                                ],
+                                "observations_sent": [
+                                    {
+                                        "index": idx,
+                                        "tool": (obs.metadata or {}).get("name"),
+                                        "ok": obs.ok,
+                                        "chars": len(obs.content or ""),
+                                        "preview": sanitize_payload(
+                                            (obs.content or "")[:300],
+                                            capture_content=True,
+                                        ),
+                                    }
+                                    for idx, obs in enumerate(prepared["observations"])
+                                ],
+                            }
+
+                        ctx_span.set_attributes(ctx_attrs)
+
+                    trace.append({
+                        "run_id": run_id,
+                        "trace_id": active_trace.trace_id,
+                        "step": step,
+                        "event": "context_budget",
+                        "budget": prepared["budget_report"],
+                    })
+
+                    with active_tracer.start_span(
+                        "llm.decide",
+                        span_type="llm_generation",
+                        attributes={"step": step},
+                    ) as llm_span:
+                        decision = decide_next(
+                            client=client,
+                            system_prompt=prepared["system_prompt"],
+                            user_message=prepared["user_message"],
+                            available_tools=prepared["available_tools"],
+                            observations=prepared["observations"],
+                            history=prepared["history"],
+                        )
+                        gen = decision.generation_meta or {}
+                        llm_span.set_llm_usage(
+                            provider=gen.get("provider"),
+                            model_name=gen.get("model"),
+                            input_tokens=gen.get("input_tokens"),
+                            output_tokens=gen.get("output_tokens"),
+                        )
+                        llm_attrs: dict[str, Any] = {
+                            "action": decision.action,
+                            "tool_name": decision.tool_name,
+                            "provider_latency_ms": gen.get("latency_ms"),
+                        }
+                        if decision.action == "tool":
+                            llm_attrs["proposed_arguments"] = sanitize_payload(
+                                decision.arguments,
+                                capture_content=active_tracer.capture_content,
+                            )
+                            if decision.tool_name == "execute_query_tool":
+                                llm_attrs["sql_query"] = decision.arguments.get("query", "")
+                        else:
+                            llm_attrs["final_answer_preview"] = sanitize_payload(
+                                (decision.final_answer or "")[:500],
+                                capture_content=active_tracer.capture_content,
+                            )
+                        llm_span.set_attributes(llm_attrs)
+
+                    trace.append({
+                        "run_id": run_id,
+                        "trace_id": active_trace.trace_id,
+                        "step": step,
+                        "event": "decision",
+                        "decision": sanitize_for_trace(decision.model_dump()),
+                    })
+
+                    if decision.action == "final":
+                        final_text = decision.final_answer or ""
+
+                        if _contains_sql_leak(final_text):
+                            sql_guard_retries += 1
+                            with active_tracer.start_span(
+                                "guardrail.sql_leak",
+                                span_type="guardrail",
+                                attributes={
+                                    "step": step,
+                                    "retry_attempt": sql_guard_retries,
+                                    "action_taken": "retry" if sql_guard_retries <= 2 else "redact",
+                                },
+                            ):
+                                _record_audit(
+                                    context,
+                                    run_id=run_id,
+                                    trace_id=active_trace.trace_id,
+                                    actor="system_sql_guardrail",
+                                    event_type="sql_leak_blocked",
+                                    decision="blocked",
+                                    risk_level="medium",
+                                    outcome="blocked",
+                                    details={
+                                        "step": step,
+                                        "retry_attempt": sql_guard_retries,
+                                    },
+                                )
+
+                            if sql_guard_retries <= 2:
+                                resolved_user_message = (
+                                    f"{resolved_user_message}\n\n"
+                                    "[INSTRUCCIÓN DEL SISTEMA]: Tu respuesta anterior incluyó código o consultas SQL. "
+                                    "Está estrictamente prohibido mostrar consultas SQL o bloques ```sql``` al usuario. "
+                                    "Reescribí la respuesta presentando únicamente los resultados, métricas, hallazgos "
+                                    "y rutas de artefactos generados en lenguaje de negocio."
+                                )
+                                continue
+
+                            final_text = re.sub(
+                                r"```sql[\s\S]*?```",
+                                "[Consulta SQL omitida por política de seguridad]",
+                                final_text,
+                                flags=re.IGNORECASE,
+                            )
+
+                        with active_tracer.start_span(
+                            "agent.final_answer",
+                            span_type="final_answer",
+                            attributes={
+                                "step": step,
+                                "answer_chars": len(final_text),
+                                "tool_calls_total": tool_calls,
+                                "sql_leak_retries": sql_guard_retries,
+                                "final_answer": sanitize_payload(
+                                    final_text,
+                                    capture_content=active_tracer.capture_content,
+                                ),
+                            },
+                        ):
+                            log_agent_event("final", message=final_text)
+
+                        return _finish(final_text, "final_answer")
+
+                    if max_tool_calls is not None and tool_calls >= max_tool_calls:
+                        log_agent_event("warn", message="Se alcanzó el presupuesto de Tool Calls.")
+                        return _finish("Se alcanzó el presupuesto de Tool Calls.", "budget")
+
+                    if not decision.tool_name:
+                        log_agent_event("warn", message="Decisión inválida: falta tool_name.")
+                        return _finish("Decisión inválida: falta tool_name.", "unrecoverable_error")
+
+                    log_agent_event(
+                        "tool_call",
+                        tool_name=decision.tool_name,
+                        arguments=decision.arguments,
+                    )
+
+                    call = ToolCall(
+                        tool_name=decision.tool_name,
+                        arguments=decision.arguments,
+                    )
+
+                    tool_span_name, tool_span_type = _classify_tool_span(decision.tool_name)
+                    tool_attrs: dict[str, Any] = {
+                        "step": step,
+                        "tool_name": decision.tool_name,
+                        "tool_category": tool_span_type,
+                        "arguments": sanitize_payload(
+                            decision.arguments,
+                            capture_content=active_tracer.capture_content,
+                        ),
+                    }
+                    if decision.tool_name == "execute_query_tool":
+                        tool_attrs["sql_query"] = decision.arguments.get("query", "")
+
+                    with active_tracer.start_span(
+                        tool_span_name,
+                        span_type=tool_span_type,  # type: ignore[arg-type]
+                        attributes=tool_attrs,
+                    ) as tool_span:
+                        try:
+                            result = registry.run(
+                                call,
+                                allowed_kinds=allowed_kinds,
+                                context=context,
+                                policy=policy,
+                            )
+                        except HitlRequiredError as hitl_exc:
+                            if context is None or policy is None:
+                                raise
+
+                            hitl_triggered = True
+                            tool_span.set_attributes(
+                                {
+                                    "hitl_required": True,
+                                    "hitl_risk_level": hitl_exc.risk_level,
+                                    "hitl_reason": hitl_exc.reason,
+                                }
+                            )
+
+                            serialized_content = (
+                                decision.model_content.model_dump(mode="json")
+                                if hasattr(decision.model_content, "model_dump")
+                                else (
+                                    decision.model_content
+                                    if isinstance(decision.model_content, dict)
+                                    else None
+                                )
+                            )
+                            hitl_run_id = f"{run_id}-s{step}-{uuid.uuid4().hex[:6]}"
+                            with active_tracer.start_span(
+                                "hitl.prepare_proposal",
+                                span_type="hitl",
+                                attributes={
+                                    "hitl_run_id": hitl_run_id,
+                                    "risk_level": hitl_exc.risk_level,
+                                    "arguments": sanitize_payload(
+                                        decision.arguments,
+                                        capture_content=active_tracer.capture_content,
+                                    ),
+                                    "sql_query": decision.arguments.get("query", ""),
+                                },
+                            ):
+                                run_state = AgentRunState(
+                                    run_id=hitl_run_id,
+                                    thread_id=context.session_id,
+                                    user_message=resolved_user_message,
+                                    context_capsule={
+                                        "functional_run_id": run_id,
+                                        "user_id": context.user_id,
+                                        "role": str(context.role),
+                                        "project_id": context.project_id,
+                                        "model_content": serialized_content,
+                                    },
+                                )
+                                prepare_action(
+                                    run_state,
+                                    tool_name=decision.tool_name,
+                                    args=decision.arguments,
+                                    rationale=hitl_exc.reason,
+                                    evidence_used=hitl_exc.evidence,
+                                    risk_level=hitl_exc.risk_level,
+                                )
+                                run_state = store.save(run_state)
+                                assert run_state.pending_action is not None
+                                _record_audit(
+                                    context,
+                                    run_id=run_id,
+                                    trace_id=active_trace.trace_id,
+                                    actor="system_hitl_gate",
+                                    event_type="hitl_approval_requested",
+                                    tool_name=decision.tool_name,
+                                    action_id=run_state.pending_action.action_id,
+                                    action_version=run_state.pending_action.version,
+                                    args_hash=run_state.pending_action.args_hash,
+                                    idempotency_key=run_state.pending_action.idempotency_key,
+                                    decision="proposed",
+                                    risk_level=run_state.pending_action.risk_level,
+                                    outcome="pending",
+                                    details={
+                                        "hitl_run_id": hitl_run_id,
+                                        "rationale": hitl_exc.reason,
+                                        "evidence": hitl_exc.evidence,
+                                        "arguments": decision.arguments,
+                                        "sql_query": decision.arguments.get("query", ""),
+                                    },
+                                )
+
+                            run_state, resolved_result, paused_seconds = _resolve_hitl_gate(
+                                run_state,
+                                context=context,
+                                registry=registry,
+                                policy=policy,
+                                allowed_kinds=allowed_kinds,
+                                checkpoint_store=store,
+                                human_decision_fn=human_decision_fn,
+                                hitl_approved_timeout_s=hitl_approved_timeout_s,
+                                functional_run_id=run_id,
+                            )
+                            started += paused_seconds
+                            active_trace.add_human_wait(paused_seconds)
+
+                            if resolved_result is None:
+                                context.pending_hitl_run = run_state
+                                tool_span.set_attribute("hitl_deferred", True)
+                                return _finish("", "waiting_for_approval")
+
+                            result = resolved_result
+
+                        if result.metadata is None:
+                            result.metadata = {}
+
+                        if result.metadata.get("error_type") in POLICY_ERROR_TYPES:
+                            policy_violation_count += 1
+
+                        tool_span.set_attributes(
+                            summarize_tool_output_for_trace(
+                                decision.tool_name,
+                                ok=result.ok,
+                                metadata=result.metadata,
+                                content=result.content,
+                                capture_content=active_tracer.capture_content,
+                            )
+                        )
+                        if not result.ok:
+                            tool_span.set_status(
+                                "error",
+                                error_message=str(result.metadata.get("error_type", "tool_error")),
+                            )
+
+                    result.metadata.setdefault("name", decision.tool_name)
+                    result.metadata.setdefault("arguments", decision.arguments)
+                    result.metadata["model_content"] = decision.model_content
+
+                    tool_calls += 1
+                    observations.append(result)
+
+                    log_agent_event(
+                        "tool_result",
+                        tool_name=decision.tool_name,
+                        result=result,
+                    )
+                    trace.append({
+                        "run_id": run_id,
+                        "trace_id": active_trace.trace_id,
+                        "step": step,
+                        "event": "observation",
+                        "tool": decision.tool_name,
+                        "arguments": sanitize_for_trace(decision.arguments),
+                        "observation": sanitize_for_trace(result.model_dump()),
+                    })
+
+            log_agent_event("warn", message="Se alcanzó el máximo de pasos.")
+            return _finish("Se alcanzó el máximo de pasos.", "max_steps")
 
 
 def render_budget_trace(trace: list[dict[str, Any]]) -> None:
@@ -898,6 +1508,7 @@ def run_chat_session(
         session_id=session_id,
         checkpoint_store=checkpoint_store,
         max_report_blocks=max_report_blocks,
+        system_prompt=system_prompt,
     ) as context:
         conv = context.conversation
 
@@ -940,6 +1551,9 @@ def run_chat_session(
                     conv.compact(keep_last=keep_last_messages)
             if resumed_run["stop_reason"] not in {"final_answer", "waiting_for_approval"}:
                 console.print(f"[yellow]Stop reason:[/yellow] {resumed_run['stop_reason']}")
+            console.print(
+                f"[dim]Observabilidad | run_id={resumed_run['run_id']} | trace_id={resumed_run['trace_id']}[/dim]"
+            )
             render_budget_trace(resumed_run["trace"])
 
             if resumed_run["stop_reason"] == "waiting_for_approval":
@@ -993,6 +1607,9 @@ def run_chat_session(
                     conv.compact(keep_last=keep_last_messages)
             if agent_run["stop_reason"] not in {"final_answer", "waiting_for_approval"}:
                 console.print(f"[yellow]Stop reason:[/yellow] {agent_run['stop_reason']}")
+            console.print(
+                f"[dim]Observabilidad | run_id={agent_run['run_id']} | trace_id={agent_run['trace_id']}[/dim]"
+            )
             render_budget_trace(agent_run["trace"])
 
             if agent_run["stop_reason"] == "waiting_for_approval":

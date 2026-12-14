@@ -6,7 +6,6 @@ from typing import Any, Literal
 
 from google import genai
 from google.genai import types
-from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
 from src.settings import settings
@@ -17,10 +16,10 @@ Role = Literal["user", "assistant"]
 
 DEFAULT_SUMMARY_MODEL = "gemini-3.1-flash-lite"
 DEFAULT_SUMMARY_SYSTEM = (
-    "Eres un asistente de compactación de historial de conversacion. "
-    "Tu objetivo es crear un resumen breve, preciso y factual con los datos proporcionados. "
-    "Conserva tablas, métricas, filtros, decisiones y hallazgos clave; "
-    "omite saludos y relleno. "
+    "Eres un asistente de compactación de historial de conversacion "
+    "Tu objetivo es crea un resumen breve, preciso y factual con los datos proporcioandos."
+    "Conserva tablas, métricas, filtros, decisiones y hallazgos clave;"
+    "omite saludos y relleno."
     "Responde solo con el resumen."
 )
 
@@ -29,7 +28,6 @@ DEFAULT_SUMMARY_SYSTEM = (
 class Message:
     role: Role
     content: str
-    message_id: int | None = None
 
     def to_dict(self) -> dict[str, str]:
         return {"role": self.role, "content": self.content}
@@ -55,80 +53,82 @@ class Conversation:
         if not loaded and self.auto_save:
             self.save()
 
-    @property
-    def _conv_table(self) -> str:
-        return f"{self.schema}.conversations"
-
-    @property
-    def _msg_table(self) -> str:
-        return f"{self.schema}.conversation_messages"
-
     def save(self) -> None:
-        """Upsert de los metadatos de la sesión y su resumen compactado en PostgreSQL."""
-        query = f"""
-            INSERT INTO {self._conv_table} (
-                session_id, user_id, summary_model, summary, updated_at
-            )
-            VALUES (%s, %s, %s, %s, NOW())
-            ON CONFLICT (session_id) DO UPDATE SET
-                user_id = COALESCE(NULLIF(EXCLUDED.user_id, ''), {self._conv_table}.user_id),
-                summary_model = EXCLUDED.summary_model,
-                summary = EXCLUDED.summary,
-                updated_at = NOW();
-        """
+        """Crea o actualiza la cabecera de la conversación en `agent_memory.conversations`."""
+        with self.pool.connection() as conn:
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    cur.execute(
+                        f"""
+                        INSERT INTO {self.schema}.conversations (
+                            session_id,
+                            user_id,
+                            summary_model,
+                            summary,
+                            updated_at
+                        )
+                        VALUES (%s, %s, %s, %s, NOW())
+                        ON CONFLICT (session_id) DO UPDATE
+                        SET summary = EXCLUDED.summary,
+                            summary_model = EXCLUDED.summary_model,
+                            user_id = CASE
+                                WHEN EXCLUDED.user_id <> '' THEN EXCLUDED.user_id
+                                ELSE {self.schema}.conversations.user_id
+                            END,
+                            updated_at = NOW();
+                        """,
+                        (
+                            self.session_id,
+                            self.user_id,
+                            self.summary_model,
+                            self.summary,
+                        ),
+                    )
+
+    def load(self) -> bool:
+        """Carga el resumen y los mensajes activos (`is_compacted = FALSE`) desde PostgreSQL."""
         with self.pool.connection() as conn:
             with conn.cursor() as cur:
                 cur.execute(
-                    query,
-                    (self.session_id, self.user_id, self.summary_model, self.summary),
+                    f"""
+                    SELECT summary, summary_model
+                    FROM {self.schema}.conversations
+                    WHERE session_id = %s;
+                    """,
+                    (self.session_id,),
                 )
-            conn.commit()
-
-    def load(self) -> bool:
-        """Carga el resumen y los mensajes activos (no compactados) desde PostgreSQL."""
-        conv_query = f"""
-            SELECT session_id, user_id, summary_model, summary
-            FROM {self._conv_table}
-            WHERE session_id = %s;
-        """
-        msg_query = f"""
-            SELECT message_id, role, content
-            FROM {self._msg_table}
-            WHERE session_id = %s
-              AND is_compacted = FALSE
-            ORDER BY message_id ASC;
-        """
-        with self.pool.connection() as conn:
-            with conn.cursor(row_factory=dict_row) as cur:
-                cur.execute(conv_query, (self.session_id,))
-                conv_row = cur.fetchone()
-                if not conv_row:
+                row = cur.fetchone()
+                if row is None:
                     return False
 
-                if not self.user_id and conv_row.get("user_id"):
-                    self.user_id = conv_row["user_id"]
+                if isinstance(row[0], str):
+                    self.summary = row[0]
 
                 if (
                     not self._explicit_summary_model
-                    and isinstance(conv_row.get("summary_model"), str)
-                    and conv_row["summary_model"].strip()
+                    and isinstance(row[1], str)
+                    and row[1].strip()
                 ):
-                    self.summary_model = conv_row["summary_model"].strip()
+                    self.summary_model = row[1].strip()
 
-                self.summary = conv_row.get("summary") or ""
+                cur.execute(
+                    f"""
+                    SELECT role, content
+                    FROM {self.schema}.conversation_messages
+                    WHERE session_id = %s
+                      AND is_compacted = FALSE
+                    ORDER BY message_id ASC;
+                    """,
+                    (self.session_id,),
+                )
+                cargados: list[Message] = []
+                for msg_role, msg_content in cur.fetchall():
+                    if msg_role in ("user", "assistant"):
+                        cargados.append(
+                            Message(role=msg_role, content=str(msg_content or ""))
+                        )
+                self.messages = cargados
 
-                cur.execute(msg_query, (self.session_id,))
-                msg_rows = cur.fetchall()
-
-        self.messages = [
-            Message(
-                role=row["role"],
-                content=str(row["content"]),
-                message_id=row["message_id"],
-            )
-            for row in msg_rows
-            if row.get("role") in ("user", "assistant")
-        ]
         return True
 
     def _get_client(self) -> genai.Client:
@@ -169,35 +169,37 @@ class Conversation:
         raise RuntimeError(f"Error al generar resumen con Gemini ({model})") from last_exc
 
     def add(self, role: Role, content: str) -> None:
-        msg = Message(role=role, content=content)
-        self.messages.append(msg)
-
+        """Agrega un mensaje a la ventana activa y lo persiste en `conversation_messages`."""
+        self.messages.append(Message(role=role, content=content))
         if self.auto_save:
-            upsert_conv = f"""
-                INSERT INTO {self._conv_table} (
-                    session_id, user_id, summary_model, summary, updated_at
-                )
-                VALUES (%s, %s, %s, %s, NOW())
-                ON CONFLICT (session_id) DO UPDATE SET
-                    user_id = COALESCE(NULLIF(EXCLUDED.user_id, ''), {self._conv_table}.user_id),
-                    updated_at = NOW();
-            """
-            insert_msg = f"""
-                INSERT INTO {self._msg_table} (session_id, role, content)
-                VALUES (%s, %s, %s)
-                RETURNING message_id;
-            """
             with self.pool.connection() as conn:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        upsert_conv,
-                        (self.session_id, self.user_id, self.summary_model, self.summary),
-                    )
-                    cur.execute(insert_msg, (self.session_id, role, content))
-                    row = cur.fetchone()
-                    if row:
-                        msg.message_id = row[0]
-                conn.commit()
+                with conn.transaction():
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            f"""
+                            INSERT INTO {self.schema}.conversations (
+                                session_id, user_id, summary_model, summary, updated_at
+                            )
+                            VALUES (%s, %s, %s, %s, NOW())
+                            ON CONFLICT (session_id) DO UPDATE
+                            SET updated_at = NOW();
+                            """,
+                            (
+                                self.session_id,
+                                self.user_id,
+                                self.summary_model,
+                                self.summary,
+                            ),
+                        )
+                        cur.execute(
+                            f"""
+                            INSERT INTO {self.schema}.conversation_messages (
+                                session_id, role, content, is_compacted
+                            )
+                            VALUES (%s, %s, %s, FALSE);
+                            """,
+                            (self.session_id, role, content),
+                        )
 
     def recent(self, max_messages: int = 10) -> list[Message]:
         if max_messages <= 0:
@@ -210,10 +212,12 @@ class Conversation:
 
         clean_summary = self.summary.strip()
         if clean_summary:
-            items.append({
-                "role": "assistant",
-                "content": f"Resumen de conversaciones anteriores:\n{clean_summary}",
-            })
+            items.append(
+                {
+                    "role": "assistant",
+                    "content": f"Resumen de conversaciones anteriores:\n{clean_summary}",
+                }
+            )
 
         items.extend(message.to_dict() for message in self.recent(max_messages))
         return items
@@ -227,7 +231,7 @@ class Conversation:
         max_output_tokens: int = 384,
         temperature: float = 0.0,
     ) -> dict[str, Any]:
-        """Compacta mensajes antiguos en `self.summary` y marca los viejos en PostgreSQL."""
+        """Compacta mensajes antiguos encadenándolos con `self.summary` y marca `is_compacted = TRUE` en PostgreSQL."""
         if keep_last < 0 or summary_item_chars <= 0:
             raise ValueError("keep_last debe ser >= 0 y summary_item_chars > 0")
 
@@ -272,33 +276,47 @@ class Conversation:
         self.messages = recent_messages
 
         if self.auto_save:
-            compacted_ids = [m.message_id for m in old_messages if m.message_id is not None]
             with self.pool.connection() as conn:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        f"""
-                        INSERT INTO {self._conv_table} (
-                            session_id, user_id, summary_model, summary, updated_at
-                        )
-                        VALUES (%s, %s, %s, %s, NOW())
-                        ON CONFLICT (session_id) DO UPDATE SET
-                            summary_model = EXCLUDED.summary_model,
-                            summary = EXCLUDED.summary,
-                            updated_at = NOW();
-                        """,
-                        (self.session_id, self.user_id, self.summary_model, self.summary),
-                    )
-                    if compacted_ids:
+                with conn.transaction():
+                    with conn.cursor() as cur:
                         cur.execute(
                             f"""
-                            UPDATE {self._msg_table}
-                            SET is_compacted = TRUE
-                            WHERE session_id = %s
-                              AND message_id = ANY(%s);
+                            UPDATE {self.schema}.conversations
+                            SET summary = %s,
+                                summary_model = %s,
+                                updated_at = NOW()
+                            WHERE session_id = %s;
                             """,
-                            (self.session_id, compacted_ids),
+                            (self.summary, self.summary_model, self.session_id),
                         )
-                conn.commit()
+                        if keep_last == 0:
+                            cur.execute(
+                                f"""
+                                UPDATE {self.schema}.conversation_messages
+                                SET is_compacted = TRUE
+                                WHERE session_id = %s
+                                  AND is_compacted = FALSE;
+                                """,
+                                (self.session_id,),
+                            )
+                        else:
+                            cur.execute(
+                                f"""
+                                WITH to_compact AS (
+                                    SELECT message_id
+                                    FROM {self.schema}.conversation_messages
+                                    WHERE session_id = %s
+                                      AND is_compacted = FALSE
+                                    ORDER BY message_id DESC
+                                    OFFSET %s
+                                )
+                                UPDATE {self.schema}.conversation_messages cm
+                                SET is_compacted = TRUE
+                                FROM to_compact
+                                WHERE cm.message_id = to_compact.message_id;
+                                """,
+                                (self.session_id, keep_last),
+                            )
 
         return {
             "summary": self.summary,
@@ -307,16 +325,16 @@ class Conversation:
         }
 
     def clear(self) -> None:
-        """Elimina la sesión y todos sus mensajes en PostgreSQL."""
+        """Elimina la conversación y sus mensajes de PostgreSQL."""
         self.messages = []
         self.summary = ""
         with self.pool.connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    f"DELETE FROM {self._conv_table} WHERE session_id = %s;",
-                    (self.session_id,),
-                )
-            conn.commit()
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    cur.execute(
+                        f"DELETE FROM {self.schema}.conversations WHERE session_id = %s;",
+                        (self.session_id,),
+                    )
 
 
 def _mostrar_todos_los_mensajes(titulo: str, mensajes: list[Message]) -> None:
@@ -397,7 +415,7 @@ if __name__ == "__main__":
             diez_mensajes_activos=conv.as_dicts(10),
         )
 
-        # Verificar recarga desde PostgreSQL en una nueva instancia
+        # Verificar recarga desde PostgreSQL
         conv_reloaded = Conversation(
             session_id="chat-pg-test-01",
             pool=pool,
@@ -407,7 +425,6 @@ if __name__ == "__main__":
         assert len(conv_reloaded.messages) == 10
         assert conv_reloaded.summary == conv.summary
         print("\n[OK] Recarga de sesión desde PostgreSQL verificada correctamente.")
-
         conv_reloaded.clear()
     finally:
         pool.close()

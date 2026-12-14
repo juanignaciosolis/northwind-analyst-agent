@@ -32,12 +32,14 @@ services:
       - DB_PASSWORD=${DB_PASSWORD}
       - DB_NAME=${DB_NAME}
       - DB_PORT=${DB_PORT}
+      - PIP_DISABLE_PIP_VERSION_CHECK=1
+      - PIP_ROOT_USER_ACTION=ignore
     command: sh -c "pip install --no-cache-dir -r requirements-init.txt && python database_init.py"
     depends_on:
       postgres_db:
         condition: service_healthy
 
-# 3. Interfaz web de pgAdmin 4
+  # 3. Interfaz web de pgAdmin 4
   pgadmin:
     image: dpage/pgadmin4:latest
     container_name: pgadmin_web

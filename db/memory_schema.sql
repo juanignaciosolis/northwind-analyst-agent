@@ -23,7 +23,6 @@ CREATE TABLE IF NOT EXISTS agent_memory.memory (
 CREATE INDEX IF NOT EXISTS idx_agent_memory_scope
     ON agent_memory.memory (user_id, project_id, course_id, session_id, status);
 
-
 CREATE TABLE IF NOT EXISTS agent_memory.conversations (
     session_id      TEXT PRIMARY KEY,
     user_id         TEXT NOT NULL DEFAULT '',
