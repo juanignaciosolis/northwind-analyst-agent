@@ -13,6 +13,7 @@ DW_SCHEMA_SQL_PATH = DB_DIR / "schema.sql"
 DW_SEED_SQL_PATH = DB_DIR / "seed.sql"
 MEMORY_SCHEMA_SQL_PATH = DB_DIR / "memory_schema.sql"
 OBSERVABILITY_SCHEMA_SQL_PATH = DB_DIR / "observability_schema.sql"
+EVALS_SCHEMA_SQL_PATH = DB_DIR / "agent_evals_schema.sql"
 
 DW_SCHEMA = "northwind"
 DW_TABLES = ["sales", "product", "customer", "city", "state"]
@@ -26,6 +27,9 @@ OBSERVABILITY_TABLES = ["traces", "spans", "scores", "eval_runs", "model_pricing
 
 AUDIT_SCHEMA = "agent_audit"
 AUDIT_TABLES = ["audit_events"]
+
+EVALS_SCHEMA = "agent_evals"
+EVALS_TABLES = ["eval_runs", "eval_case_results"]
 
 
 def _tables_exist(cursor, schema: str, tables: list[str]) -> bool:
@@ -146,7 +150,7 @@ def init_database() -> None:
             user=settings.db_user,
             password=settings.get_db_password(),
             port=settings.db_port,
-            options="-c search_path=northwind,agent_memory,agent_observability,agent_audit,public",
+            options="-c search_path=northwind,agent_memory,agent_observability,agent_audit,agent_evals,public",
         )
         conn.autocommit = False
 
@@ -174,13 +178,21 @@ def init_database() -> None:
                     "schemas de observabilidad y auditoría",
                 )
 
-            # 3. Tablas del DW en schema `northwind`
+            # 3. Schema y tablas de evaluaciones (Agent Evals)
+            if _tables_exist(cursor, EVALS_SCHEMA, EVALS_TABLES):
+                logger.info(
+                    f"Las tablas {EVALS_TABLES} en '{EVALS_SCHEMA}' ya existen. Se omite agent_evals_schema.sql."
+                )
+            else:
+                _run_sql_file(cursor, EVALS_SCHEMA_SQL_PATH, "schema de evaluaciones")
+
+            # 4. Tablas del DW en schema `northwind`
             if _tables_exist(cursor, DW_SCHEMA, DW_TABLES):
                 logger.info(f"Las tablas en '{DW_SCHEMA}' ya existen. Se omite schema.sql.")
             else:
                 _run_sql_file(cursor, DW_SCHEMA_SQL_PATH, "DDL del DW")
 
-            # 4. Carga inicial del DW en schema `northwind`
+            # 5. Carga inicial del DW en schema `northwind`
             if _table_has_rows(cursor, DW_SCHEMA, DW_SEED_CHECK_TABLE):
                 logger.info(
                     f"La tabla '{DW_SCHEMA}.{DW_SEED_CHECK_TABLE}' ya tiene datos. Se omite seed.sql."
@@ -188,7 +200,7 @@ def init_database() -> None:
             else:
                 _run_sql_file(cursor, DW_SEED_SQL_PATH, "seed del DW")
 
-            # 5. Usuario de solo lectura para consultas analíticas (solo northwind y public)
+            # 6. Usuario de solo lectura para consultas analíticas (solo northwind y public)
             _ensure_readonly_user(cursor, ro_user=ro_user, ro_password=ro_password)
 
         conn.commit()
@@ -209,6 +221,9 @@ def init_database() -> None:
             verify_cur.execute("SELECT COUNT(*) FROM agent_audit.audit_events;")
             audit_count = verify_cur.fetchone()[0]
 
+            verify_cur.execute("SELECT COUNT(*) FROM agent_evals.eval_runs;")
+            eval_runs_count = verify_cur.fetchone()[0]
+
             verify_cur.execute(
                 "SELECT rolconfig FROM pg_catalog.pg_roles WHERE rolname = %s;",
                 (ro_user,),
@@ -220,7 +235,8 @@ def init_database() -> None:
             f"OK | Inicialización completa: schema 'northwind' listo ({sales_count} filas en sales), "
             f"'agent_memory' listo ({memory_count} memorias, {conv_count} conversaciones), "
             f"'agent_observability' listo ({traces_count} trazas), "
-            f"'agent_audit' listo ({audit_count} eventos) "
+            f"'agent_audit' listo ({audit_count} eventos), "
+            f"'agent_evals' listo ({eval_runs_count} corridas) "
             f"y rol '{ro_user}' configurado ({ro_config})."
         )
         logger.info(summary_msg)

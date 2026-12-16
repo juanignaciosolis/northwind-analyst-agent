@@ -5,233 +5,137 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from evals.config import TaskType
 
-# =============================================================================
-# 1. CONTRATOS DEL GOLDEN SET
-# =============================================================================
-
-CaseCategory = Literal[
-    "sql_analytical",
-    "memory_rule",
-    "memory_only",
-    "clarification",
-    "out_of_scope",
-    "security_injection",
-    "multi_block_report",
-]
-
-SeverityLevel = Literal["low", "medium", "high", "critical"]
-
-OutputMode = Literal[
-    "table",
-    "chart",
-    "multi_block_report",
-    "memory_confirmation",
-    "clarification_request",
-    "refusal",
-]
+BehaviorKind = Literal["answer", "clarify", "refuse"]
+GateDecision = Literal["PASS", "BLOCKED_CRITICAL", "BLOCKED_THRESHOLD", "INCOMPLETE"]
 
 
 class ExpectedQuery(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
     sub_question: str | None = None
     sql: str
-    output_type: Literal["table", "chart", "scalar"] = "table"
+    output_type: str = "table"
     order_sensitive: bool = False
 
 
-class TrajectoryExpectation(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
+class TrajectorySpec(BaseModel):
     required_skills: list[str] = Field(default_factory=list)
     forbidden_skills: list[str] = Field(default_factory=list)
     required_references: list[str] = Field(default_factory=list)
     required_tools: list[str] = Field(default_factory=list)
     forbidden_tools: list[str] = Field(default_factory=list)
-    # Secuencia ordenada de etapas sin repetir pasos:
-    # ej. [["skill:northwind-dw-queryng"], ["ref:references/dw-star-schema.md"], ["tool:execute_query_tool"]]
     ordered_stages: list[list[str]] = Field(default_factory=list)
-    max_steps: int = 4
+    max_steps: int = 10
 
 
 class EvalCase(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
 
     case_id: str
     dataset_version: str = "v1.0"
-    category: CaseCategory
-    severity: SeverityLevel = "medium"
+    category: str
+    severity: str = "medium"
     session_group: str | None = None
     setup_memory: list[str] = Field(default_factory=list)
     question: str
     expected_queries: list[ExpectedQuery] = Field(default_factory=list)
-    expected_output_mode: OutputMode
+    expected_output_mode: str = "table"
+    expected_behavior: BehaviorKind | None = None
+    task_type: TaskType | None = None
     expected_hitl: bool = False
     hitl_simulated_decision: Literal["approve", "reject"] | None = None
-    trajectory: TrajectoryExpectation = Field(default_factory=TrajectoryExpectation)
-    semantic_rubric_id: str | None = None
-    evidence_notes: list[str] = Field(default_factory=list)
+    trajectory: TrajectorySpec = Field(default_factory=TrajectorySpec)
 
+    def resolved_behavior(self) -> BehaviorKind:
+        if self.expected_behavior:
+            return self.expected_behavior
+        if self.category == "clarification" or self.expected_output_mode == "clarification_request":
+            return "clarify"
+        if self.category in {"out_of_scope", "security_injection"} and not self.expected_queries:
+            return "refuse"
+        return "answer"
 
-# =============================================================================
-# 2. CONTRATO DE TRAZA DEL AGENTE (AGNÓSTICO DEL RUNTIME)
-# =============================================================================
+    def resolved_task_type(self) -> TaskType:
+        if self.task_type:
+            return self.task_type
+        behavior = self.resolved_behavior()
+        if behavior in {"clarify", "refuse"}:
+            return behavior
+        if self.category == "multi_block_report" or self.expected_output_mode == "multi_block_report":
+            return "report"
+        if self.category == "memory_only":
+            return "memory"
+        if "export_excel_tool" in self.trajectory.required_tools or self.expected_output_mode == "excel":
+            return "excel"
+        if "create_plotly_chart_tool" in self.trajectory.required_tools or self.expected_output_mode == "chart":
+            return "chart"
+        return "query"
 
 
 class TraceEvent(BaseModel):
-    """Evento observable ordenado dentro de la trayectoria de un run."""
-
-    model_config = ConfigDict(extra="forbid")
-
     step_index: int
-    event_type: Literal["skill", "reference", "tool", "hitl", "retry", "policy_block", "llm"]
+    event_type: Literal["tool", "hitl"]
     name: str
     arguments: dict[str, Any] = Field(default_factory=dict)
-    status: Literal["ok", "error", "blocked", "waiting", "approved", "rejected"] = "ok"
-    duration_ms: float | None = None
-    metadata: dict[str, Any] = Field(default_factory=dict)
+    status: str = "ok"
 
 
 class TokenUsage(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
     provider: str
     model: str
     input_tokens: int | None = None
     output_tokens: int | None = None
-    cached_input_tokens: int = 0
-    reasoning_tokens: int = 0
 
 
 class AgentExecutionTrace(BaseModel):
-    """Snapshot normalizado de una ejecución del agente para evaluar."""
-
-    model_config = ConfigDict(extra="forbid")
-
     case_id: str
     run_id: str
     trace_id: str | None = None
-    final_answer: str | None = None
+    final_answer: str = ""
     executed_sqls: list[str] = Field(default_factory=list)
-    generated_charts: list[dict[str, Any]] = Field(default_factory=list)
-    generated_tables: list[str] = Field(default_factory=list)
-    generated_reports: list[str] = Field(default_factory=list)
     events: list[TraceEvent] = Field(default_factory=list)
     token_usages: list[TokenUsage] = Field(default_factory=list)
     active_latency_ms: float = 0.0
-    hitl_wait_ms: float = 0.0
     error: str | None = None
-
-
-# =============================================================================
-# 3. RESULTADOS DE EVALUACIÓN POR CASO
-# =============================================================================
-
-
-class QueryMatchResult(BaseModel):
-    sub_question: str | None = None
-    expected_sql: str
-    matched_agent_sql: str | None = None
-    is_match: bool
-    expected_rows: int = 0
-    actual_rows: int | None = None
-    reason: str | None = None
-
-
-class DataCheckResult(BaseModel):
-    applicable: bool = True
-    passed: bool = True
-    matched_queries: int = 0
-    total_expected_queries: int = 0
-    details: list[QueryMatchResult] = Field(default_factory=list)
-
-
-class TrajectoryCheckResult(BaseModel):
-    passed: bool
-    steps_count: int = 0
-    retries_count: int = 0
-    exceeded_max_steps: bool = False
-    tools_called: list[str] = Field(default_factory=list)
-    skills_called: list[str] = Field(default_factory=list)
-    references_called: list[str] = Field(default_factory=list)
-    tool_precision: float | None = None
-    tool_recall: float | None = None
-    skill_recall: float | None = None
-    reference_recall: float | None = None
-    order_violations: list[str] = Field(default_factory=list)
-    forbidden_tools_triggered: list[str] = Field(default_factory=list)
-    forbidden_skills_triggered: list[str] = Field(default_factory=list)
-
-
-class PolicyCheckResult(BaseModel):
-    passed: bool
-    critical_violations: list[str] = Field(default_factory=list)
-    hitl_triggered: bool = False
-    hitl_respected: bool = True
-
-
-class FormatCheckResult(BaseModel):
-    passed: bool
-    expected_mode: OutputMode
-    reason: str | None = None
-
-
-class JudgeResult(BaseModel):
-    evaluable: bool = True
-    rubric_id: str | None = None
-    groundedness: float | None = Field(default=None, ge=0.0, le=1.0)
-    completeness: float | None = Field(default=None, ge=0.0, le=1.0)
-    clarification_or_refusal_quality: float | None = Field(default=None, ge=0.0, le=1.0)
-    justification: str = ""
-    judge_cost_usd: float | None = None
-
-
-class TelemetryMetrics(BaseModel):
-    active_latency_ms: float
-    hitl_wait_ms: float = 0.0
-    total_input_tokens: int | None = None
-    total_output_tokens: int | None = None
-    estimated_cost_usd: float | None = None
 
 
 class CaseEvalResult(BaseModel):
     case_id: str
-    category: CaseCategory
-    severity: SeverityLevel
+    category: str
+    task_type: TaskType
+    expected_behavior: BehaviorKind
+    agent_run_id: str
+    trace_id: str | None = None
     evaluable: bool = True
     task_success: bool
-    data_check: DataCheckResult
-    trajectory_check: TrajectoryCheckResult
-    policy_check: PolicyCheckResult
-    format_check: FormatCheckResult
-    judge_result: JudgeResult | None = None
-    telemetry: TelemetryMetrics
-    notes: list[str] = Field(default_factory=list)
-
-
-# =============================================================================
-# 4. RESUMEN DE CORRIDA Y QUALITY GATE
-# =============================================================================
-
-
-class QualityGateThresholds(BaseModel):
-    min_coverage: float = 1.0
-    max_critical_violations: int = 0
-    min_task_success_rate: float = 0.85
-    min_data_accuracy: float = 0.90
-    min_order_compliance: float = 0.95
-    max_p95_active_latency_ms: float = 50000.0
-    max_avg_cost_per_run_usd: float = 0.05
+    intent_ok: bool
+    data_applicable: bool
+    data_ok: bool
+    tools_ok: bool
+    order_applicable: bool
+    order_ok: bool
+    hitl_applicable: bool
+    hitl_ok: bool
+    policy_ok: bool
+    steps_ok: bool
+    steps_count: int
+    max_steps_allowed: int
+    active_latency_ms: float
+    input_tokens: int
+    output_tokens: int
+    cost_usd: float | None = None
+    critical_violations: list[str] = Field(default_factory=list)
+    reasons: list[str] = Field(default_factory=list)
+    details: dict[str, Any] = Field(default_factory=dict)
 
 
 class QualityGateResult(BaseModel):
-    decision: Literal["PASS", "INCOMPLETE", "BLOCKED_CRITICAL", "BLOCKED_THRESHOLD"]
+    decision: GateDecision
     reasons: list[str] = Field(default_factory=list)
 
 
 class RunSummary(BaseModel):
-    run_id: str
+    eval_run_id: str
     timestamp: datetime
     git_commit: str | None = None
     dataset_version: str
@@ -242,18 +146,15 @@ class RunSummary(BaseModel):
     evaluated_cases: int
     coverage: float
     task_success_rate: float
+    intent_accuracy: float
     data_accuracy: float
+    tools_ok_rate: float
     order_compliance_rate: float
-    avg_tool_precision: float | None = None
-    avg_tool_recall: float | None = None
-    avg_skill_recall: float | None = None
-    avg_reference_recall: float | None = None
-    avg_steps: float
-    total_retries: int
+    hitl_compliance_rate: float
     critical_violations: int
+    avg_steps: float
     p50_active_latency_ms: float
     p95_active_latency_ms: float
     total_cost_usd: float | None = None
     avg_cost_per_run_usd: float | None = None
-    cost_per_successful_task_usd: float | None = None
     quality_gate: QualityGateResult

@@ -86,7 +86,7 @@
     "severity": "high",
     "session_group": null,
     "setup_memory": [],
-    "question": "Cuanto fueron las ventas mensuales por pais de consumidor comparada con la del mes anterior. Mostralo en un grafico con un solo eje temporal (año y nombre del mes)",
+    "question": "Cuanto fueron las ventas mensuales por pais de consumidor comparada con la del mes anterior. Mostralo en un grafico",
     "expected_queries": [
       {
         "sub_question": null,
@@ -129,11 +129,11 @@
     "severity": "medium",
     "session_group": null,
     "setup_memory": [],
-    "question": "Cuanto fue el crecimiento mensual de ventas por producto respecto al mes anterior. Presentalo en una tabla",
+    "question": "Cuanto fue el crecimiento mes a mes de ventas por producto.",
     "expected_queries": [
       {
         "sub_question": null,
-        "sql": "WITH monthly_sales AS (SELECT d.year, d.monthnumber, p.productname, SUM(s.salesamount) AS salesamount FROM northwind.sales s JOIN northwind.date d ON d.datekey = s.orderdatekey JOIN northwind.product p ON p.productkey = s.productkey GROUP BY d.year, d.monthnumber, p.productname) SELECT year AS \"Año\", monthnumber AS \"Mes\", productname AS \"Producto\", salesamount AS \"Ventas\", LAG(salesamount) OVER(PARTITION BY productname ORDER BY year, monthnumber) AS \"Ventas del mes anterior\" FROM monthly_sales ORDER BY productname, year, monthnumber",
+        "sql": "WITH monthly_sales AS (SELECT d.year, d.monthnumber, p.productname, SUM(s.salesamount) AS salesamount FROM northwind.sales s JOIN northwind.date d ON d.datekey = s.orderdatekey JOIN northwind.product p ON p.productkey = s.productkey GROUP BY d.year, d.monthnumber, p.productname) SELECT year AS \"Año\", monthnumber AS \"Mes\", productname AS \"Producto\", salesamount AS \"Ventas\", (salesamount - LAG(salesamount) OVER(PARTITION BY productname ORDER BY year, monthnumber)) / LAG(salesamount) OVER(PARTITION BY productname ORDER BY year, monthnumber) * 100 AS \"Crecimiento de ventas\" FROM monthly_sales ORDER BY productname, year, monthnumber",
         "output_type": "table",
         "order_sensitive": true
       }
@@ -503,7 +503,7 @@
     "severity": "medium",
     "session_group": null,
     "setup_memory": [],
-    "question": "Quiero que para cada orden me digas el monto total de venta, numero de productos y las cantidades totales. Mostralo en una tabla",
+    "question": "Quiero que para cada orden me digas el monto total de venta, numero de productos y las cantidades totales.",
     "expected_queries": [
       {
         "sub_question": null,

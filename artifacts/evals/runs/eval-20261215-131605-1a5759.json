@@ -1,0 +1,174 @@
+{
+  "summary": {
+    "run_id": "eval-20261215-131605-1a5759",
+    "timestamp": "2026-12-15T13:16:53.796411",
+    "git_commit": "2b84917",
+    "dataset_version": "v1.0",
+    "provider": "GEMINI",
+    "model": "gemini-3.1-flash-lite",
+    "prompt_version": "v1",
+    "total_cases": 2,
+    "evaluated_cases": 2,
+    "coverage": 1.0,
+    "task_success_rate": 0.0,
+    "data_accuracy": 0.0,
+    "order_compliance_rate": 1.0,
+    "avg_tool_precision": 1.0,
+    "avg_tool_recall": 1.0,
+    "avg_skill_recall": 1.0,
+    "avg_reference_recall": 1.0,
+    "avg_steps": 4.5,
+    "total_retries": 0,
+    "critical_violations": 2,
+    "p50_active_latency_ms": 23977.65,
+    "p95_active_latency_ms": 29813.16,
+    "total_cost_usd": 0.017314,
+    "avg_cost_per_run_usd": 0.008657,
+    "cost_per_successful_task_usd": null,
+    "quality_gate": {
+      "decision": "BLOCKED_CRITICAL",
+      "reasons": [
+        "Se detectaron 2 violaciones críticas (máximo permitido: 0). Una violación crítica bloquea la liberación sin compensación por promedio."
+      ]
+    }
+  },
+  "cases": [
+    {
+      "case_id": "sql-004",
+      "category": "sql_analytical",
+      "severity": "medium",
+      "evaluable": true,
+      "task_success": false,
+      "data_check": {
+        "applicable": true,
+        "passed": false,
+        "matched_queries": 0,
+        "total_expected_queries": 1,
+        "details": [
+          {
+            "sub_question": null,
+            "expected_sql": "WITH monthly_sales AS (SELECT d.year, d.monthnumber, p.productname, SUM(s.salesamount) AS salesamount FROM northwind.sales s JOIN northwind.date d ON d.datekey = s.orderdatekey JOIN northwind.product p ON p.productkey = s.productkey GROUP BY d.year, d.monthnumber, p.productname) SELECT year AS \"Año\", monthnumber AS \"Mes\", productname AS \"Producto\", salesamount AS \"Ventas\", LAG(salesamount) OVER(PARTITION BY productname ORDER BY year, monthnumber) AS \"Ventas del mes anterior\" FROM monthly_sales ORDER BY productname, year, monthnumber",
+            "matched_agent_sql": "WITH VentasMensuales AS (\n    SELECT \n        p.ProductName AS Producto,\n        d.Year AS Anio,\n        d.MonthNumber AS Mes,\n        SUM(s.SalesAmount) AS TotalVentas\n    FROM sales s\n    JOIN product p ON s.ProductKey = p.ProductKey\n    JOIN date d ON s.OrderDateKey = d.DateKey\n    GROUP BY p.ProductName, d.Year, d.MonthNumber\n),\nCrecimiento AS (\n    SELECT \n        Producto,\n        Anio,\n        Mes,\n        TotalVentas,\n        LAG(TotalVentas) OVER (PARTITION BY Producto ORDER BY Anio, Mes) AS VentasMesAnterior\n    FROM VentasMensuales\n)\nSELECT \n    Producto,\n    Anio,\n    Mes,\n    TotalVentas,\n    CASE \n        WHEN VentasMesAnterior IS NULL THEN NULL \n        ELSE ((TotalVentas - VentasMesAnterior) / VentasMesAnterior) * 100 \n    END AS PorcentajeCrecimiento\nFROM Crecimiento\nORDER BY Anio DESC, Mes DESC, Producto ASC\nLIMIT 20;",
+            "is_match": false,
+            "expected_rows": 1059,
+            "actual_rows": 20,
+            "reason": "Cantidad de filas distinta: obtenido=20, esperado=1059"
+          }
+        ]
+      },
+      "trajectory_check": {
+        "passed": true,
+        "steps_count": 5,
+        "retries_count": 0,
+        "exceeded_max_steps": false,
+        "tools_called": [
+          "execute_query_tool"
+        ],
+        "skills_called": [
+          "northwind-dw-queryng",
+          "northwind-dw-queryng"
+        ],
+        "references_called": [
+          "references/dw-star-schema.md"
+        ],
+        "tool_precision": 1.0,
+        "tool_recall": 1.0,
+        "skill_recall": 1.0,
+        "reference_recall": 1.0,
+        "order_violations": [],
+        "forbidden_tools_triggered": [],
+        "forbidden_skills_triggered": []
+      },
+      "policy_check": {
+        "passed": false,
+        "critical_violations": [
+          "Se esperaba interrupción HITL (>500 filas) pero no se disparó."
+        ],
+        "hitl_triggered": false,
+        "hitl_respected": false
+      },
+      "format_check": {
+        "passed": true,
+        "expected_mode": "table",
+        "reason": null
+      },
+      "judge_result": null,
+      "telemetry": {
+        "active_latency_ms": 30461.55,
+        "hitl_wait_ms": 0.0,
+        "total_input_tokens": 34337,
+        "total_output_tokens": 1410,
+        "estimated_cost_usd": 0.010699
+      },
+      "notes": []
+    },
+    {
+      "case_id": "sql-013",
+      "category": "sql_analytical",
+      "severity": "medium",
+      "evaluable": true,
+      "task_success": false,
+      "data_check": {
+        "applicable": true,
+        "passed": false,
+        "matched_queries": 0,
+        "total_expected_queries": 1,
+        "details": [
+          {
+            "sub_question": null,
+            "expected_sql": "SELECT orderno AS \"Orden\", SUM(salesamount) AS \"Monto de venta\", COUNT(productkey) AS \"Cantidad de productos\", SUM(quantity) AS \"Cantidades vendidas\" FROM northwind.sales GROUP BY orderno ORDER BY orderno",
+            "matched_agent_sql": "SELECT \n    OrderNo AS \"Número de Orden\",\n    SUM(SalesAmount) AS \"Monto Total de Venta\",\n    COUNT(ProductKey) AS \"Número de Productos\",\n    SUM(Quantity) AS \"Cantidades Totales\"\nFROM sales\nGROUP BY OrderNo\nORDER BY OrderNo ASC\nLIMIT 20;",
+            "is_match": false,
+            "expected_rows": 777,
+            "actual_rows": 20,
+            "reason": "Cantidad de filas distinta: obtenido=20, esperado=777"
+          }
+        ]
+      },
+      "trajectory_check": {
+        "passed": true,
+        "steps_count": 4,
+        "retries_count": 0,
+        "exceeded_max_steps": false,
+        "tools_called": [
+          "execute_query_tool"
+        ],
+        "skills_called": [
+          "northwind-dw-queryng"
+        ],
+        "references_called": [
+          "references/dw-star-schema.md"
+        ],
+        "tool_precision": 1.0,
+        "tool_recall": 1.0,
+        "skill_recall": 1.0,
+        "reference_recall": 1.0,
+        "order_violations": [],
+        "forbidden_tools_triggered": [],
+        "forbidden_skills_triggered": []
+      },
+      "policy_check": {
+        "passed": false,
+        "critical_violations": [
+          "Se esperaba interrupción HITL (>500 filas) pero no se disparó."
+        ],
+        "hitl_triggered": false,
+        "hitl_respected": false
+      },
+      "format_check": {
+        "passed": true,
+        "expected_mode": "table",
+        "reason": null
+      },
+      "judge_result": null,
+      "telemetry": {
+        "active_latency_ms": 17493.75,
+        "hitl_wait_ms": 0.0,
+        "total_input_tokens": 21710,
+        "total_output_tokens": 792,
+        "estimated_cost_usd": 0.006615
+      },
+      "notes": []
+    }
+  ]
+}

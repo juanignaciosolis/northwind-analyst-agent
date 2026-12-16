@@ -33,10 +33,10 @@ No redactes ninguna respuesta al usuario hasta haber ejecutado `generate_html_re
 
 ## Reglas
 
-- Ejecutá las herramientas de inmediato en el mismo turno sin pedir confirmación previa al usuario, salvo que falte definir el alcance del informe (paso 5).
+- Pedi aclaraciones al usuario cuando las especificaciones del reporte o resumen solicitado no estan claras y especificas respecto a los datos que debes consultar para realizarlo.
 - Cargá siempre references/dw-star-schema.md antes de escribir consultas SQL.
 - Ejecutá una consulta SQL por separado por cada dimensión o eje del reporte.
-- Todo bloque de tipo grafico en generate_html_report_tool debe incluir description resumida.
+- Todo bloque de tipo grafico o tabla en generate_html_report_tool debe incluir description resumida.
 - Respetá siempre las reglas y definiciones recuperadas de la memoria.
 - Los alias de las columnas en SQL deben estar en español y ser descriptivos.
 - Usa los nombres y evita los codigos internos de tablas y columnas en tus respuestas al usuario.
