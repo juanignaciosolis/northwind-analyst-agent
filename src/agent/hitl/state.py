@@ -9,7 +9,7 @@ import uuid
 
 from pydantic import BaseModel, Field
 
-from src.agent.tools.tools import ExecutionContext, ToolPolicy, ToolRegistry
+from src.agent.tools import ExecutionContext, ToolPolicy, ToolRegistry
 
 RunStatus = Literal[
     "new",
@@ -32,12 +32,12 @@ PENDING_HITL_STATUSES: set[RunStatus] = {
 
 
 def utc_now_iso() -> str:
-    """Devuelve el instante actual en UTC como texto ISO-8601."""
+    """Devuelve el instante actual en UTC en formato ISO-8601."""
     return datetime.now(timezone.utc).isoformat()
 
 
 def canonical_hash(value: Any) -> str:
-    """Calcula una huella SHA-256 estable para un valor JSON-serializable."""
+    """Calcula una huella SHA-256 determinística para un valor JSON-serializable."""
     raw = json.dumps(
         value,
         ensure_ascii=False,
@@ -48,6 +48,8 @@ def canonical_hash(value: Any) -> str:
 
 
 class ProposedAction(BaseModel):
+    """Propuesta versionada de acción sensible pendiente de revisión humana (C11)."""
+
     action_id: str = Field(default_factory=lambda: "act-" + str(uuid.uuid4()))
     tool_name: str
     args: dict[str, Any]
@@ -59,7 +61,13 @@ class ProposedAction(BaseModel):
     idempotency_key: str
 
 
+# Alias alineado al vocabulario de Clase 11
+PendingAction = ProposedAction
+
+
 class HumanDecision(BaseModel):
+    """Decisión humana estructurada ligada a una propuesta, versión y hash exactos (C11)."""
+
     decision: DecisionKind
     actor: str = Field(min_length=2)
     action_id: str
@@ -70,6 +78,8 @@ class HumanDecision(BaseModel):
 
 
 class AgentRunState(BaseModel):
+    """Estado operativo durable y versionado de una ejecución HITL (C11)."""
+
     run_id: str = Field(default_factory=lambda: "run-" + str(uuid.uuid4()))
     thread_id: str
     user_message: str
@@ -83,28 +93,29 @@ class AgentRunState(BaseModel):
 
 
 class StaleCheckpointError(RuntimeError):
-    """El State parte de una versión anterior a la última persistida."""
+    """El State parte de una versión anterior a la última persistida (optimistic concurrency)."""
 
 
 class DecisionMismatchError(ValueError):
-    """La decisión humana no apunta a la propuesta actualmente pendiente."""
+    """La decisión humana no coincide con el `action_id`, versión o `args_hash` vigente."""
 
 
 class InvalidTransitionError(ValueError):
-    """El workflow intentó una transición no permitida por su State actual."""
+    """El workflow intentó una transición no permitida desde su `status` actual."""
 
 
 class JsonCheckpointStore:
-    """Store JSON de snapshots versionados por ``run_id``."""
+    """Almacén local de snapshots JSON versionados por `run_id` (C11)."""
 
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path) -> None:
+        """Inicializa el archivo JSON de checkpoints si no existe."""
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         if not self.path.exists():
             self.path.write_text("{}", encoding="utf-8")
 
     def save(self, state: AgentRunState) -> AgentRunState:
-        """Persiste un State y avanza su ``checkpoint_version``."""
+        """Persiste un snapshot del State verificando versión para evitar sobrescrituras obsoletas."""
         raw = self.path.read_text(encoding="utf-8").strip()
         data = json.loads(raw) if raw else {}
         current = data.get(state.run_id)
@@ -129,7 +140,7 @@ class JsonCheckpointStore:
         return saved
 
     def load(self, run_id: str) -> AgentRunState:
-        """Recupera y valida el último State persistido de un run."""
+        """Recupera y valida el último snapshot persistido de un `run_id`."""
         raw = self.path.read_text(encoding="utf-8").strip()
         data = json.loads(raw) if raw else {}
         if run_id not in data:
@@ -137,7 +148,7 @@ class JsonCheckpointStore:
         return AgentRunState.model_validate(data[run_id]["state"])
 
     def find_pending_by_thread(self, thread_id: str) -> AgentRunState | None:
-        """Busca si existe un run pendiente de acción humana para el ``thread_id`` dado."""
+        """Busca un run pendiente de decisión humana para el `thread_id` indicado."""
         raw = self.path.read_text(encoding="utf-8").strip()
         data = json.loads(raw) if raw else {}
         for entry in data.values():
@@ -152,12 +163,14 @@ class JsonCheckpointStore:
 
 def add_event(state: AgentRunState, event: str, **metadata: Any) -> None:
     """Agrega un hecho auditable al event log del State."""
-    state.events.append({
-        "event_id": "evt-" + str(uuid.uuid4()),
-        "event": event,
-        "timestamp": utc_now_iso(),
-        **metadata,
-    })
+    state.events.append(
+        {
+            "event_id": "evt-" + str(uuid.uuid4()),
+            "event": event,
+            "timestamp": utc_now_iso(),
+            **metadata,
+        }
+    )
 
 
 def build_action(
@@ -170,20 +183,19 @@ def build_action(
     action_id: str | None = None,
     version: int = 1,
 ) -> ProposedAction:
-    """Construye una propuesta versionada antes de ejecutar un side effect."""
-    action_id = action_id or "act-" + str(uuid.uuid4())
+    """Construye una propuesta versionada con `args_hash` e `idempotency_key` estables."""
+    resolved_action_id = action_id or "act-" + str(uuid.uuid4())
+    args_digest = canonical_hash(args)
     return ProposedAction(
-        action_id=action_id,
+        action_id=resolved_action_id,
         tool_name=tool_name,
         args=dict(args),
         rationale=rationale,
         evidence_used=list(evidence_used),
         risk_level=risk_level,
         version=version,
-        args_hash=canonical_hash(args),
-        idempotency_key=(
-            f"{tool_name}:{action_id}:v{version}:{canonical_hash(args)}"
-        ),
+        args_hash=args_digest,
+        idempotency_key=f"{tool_name}:{resolved_action_id}:v{version}:{args_digest}",
     )
 
 
@@ -196,7 +208,7 @@ def prepare_action(
     evidence_used: list[str],
     risk_level: RiskLevel = "medium",
 ) -> AgentRunState:
-    """Prepara una acción y mueve el run al Human Gate."""
+    """Prepara una acción sensible y mueve el run al estado `waiting_for_approval`."""
     if state.status != "new":
         raise InvalidTransitionError(f"prepare no permitido desde {state.status}")
 
@@ -223,7 +235,7 @@ def _assert_decision_targets_current_proposal(
     action: ProposedAction,
     decision: HumanDecision,
 ) -> None:
-    """Verifica que la decisión corresponda exactamente a la propuesta vigente."""
+    """Comprueba que la decisión corresponda exactamente a la propuesta vigente."""
     if decision.action_id != action.action_id:
         raise DecisionMismatchError("action_id no coincide con la propuesta actual")
     if decision.proposal_version != action.version:
@@ -238,11 +250,9 @@ def apply_human_decision(
     *,
     editable_fields: set[str] | None = None,
 ) -> AgentRunState:
-    """Aplica ``approve``, ``edit`` o ``reject`` sobre la propuesta vigente."""
+    """Aplica `approve`, `edit` (nueva versión) o `reject` sobre la propuesta vigente."""
     if state.status != "waiting_for_approval":
-        raise InvalidTransitionError(
-            f"el run no espera aprobación: {state.status}"
-        )
+        raise InvalidTransitionError(f"el run no espera aprobación: {state.status}")
     if state.pending_action is None:
         raise InvalidTransitionError("no existe pending_action")
 
@@ -308,9 +318,7 @@ def mark_policy_authorized(
 ) -> AgentRunState:
     """Registra que Validation + Policy habilitaron la propuesta aprobada."""
     if state.status != "approved_pending_policy":
-        raise InvalidTransitionError(
-            f"Policy no esperada desde {state.status}"
-        )
+        raise InvalidTransitionError(f"Policy no esperada desde {state.status}")
     state.status = "executing"
     add_event(
         state,
@@ -326,11 +334,9 @@ def mark_policy_denied(
     *,
     reason: str,
 ) -> AgentRunState:
-    """Finaliza el run cuando Policy rechaza una propuesta ya aprobada."""
+    """Finaliza el run en `failed` cuando Policy rechaza una propuesta ya aprobada."""
     if state.status != "approved_pending_policy":
-        raise InvalidTransitionError(
-            f"Policy no esperada desde {state.status}"
-        )
+        raise InvalidTransitionError(f"Policy no esperada desde {state.status}")
     state.status = "failed"
     add_event(state, "policy_denied", reason=reason)
     return state
@@ -342,12 +348,8 @@ def build_policy_context(
     actor: str,
     base_context: ExecutionContext,
 ) -> ExecutionContext:
-    """Construye el contexto confiable de autorización para el run evaluado.
-
-    Jamás deriva roles ni privilegios del texto ``actor`` aportado por quien
-    aprueba; hereda los recursos verificados de la sesión con un ``run_id``
-    aislado.
-    """
+    """Construye el contexto confiable para Policy sin derivar permisos del campo `actor`."""
+    _ = actor  # Conservado en firma por trazabilidad; jamás amplía privilegios
     return ExecutionContext(
         user_id=base_context.user_id,
         session_id=base_context.session_id,
@@ -376,11 +378,9 @@ def reauthorize_current_action(
     policy: ToolPolicy,
     base_context: ExecutionContext,
 ) -> tuple[AgentRunState, dict[str, Any] | None, str | None]:
-    """Revalida argumentos y vuelve a ejecutar Policy después del Human Gate."""
+    """Revalida schema, `args_hash` y ToolPolicy después de la aprobación humana (C11)."""
     if state.status != "approved_pending_policy":
-        raise InvalidTransitionError(
-            f"reauthorize no permitido desde {state.status}"
-        )
+        raise InvalidTransitionError(f"reauthorize no permitido desde {state.status}")
     if state.pending_action is None:
         raise InvalidTransitionError("no existe pending_action")
     if state.last_decision is None or state.last_decision.decision != "approve":

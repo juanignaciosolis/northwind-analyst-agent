@@ -39,7 +39,7 @@ REDACTED = "***REDACTED***"
 
 
 def compute_text_version(text: str | None, *, prefix: str = "v") -> str:
-    """Genera una huella corta y determinística (8 hex) para versionar prompts o políticas."""
+    """Genera una huella SHA-256 corta (8 hex) para versionar prompts o políticas (C15)."""
     if not text:
         return f"{prefix}-empty"
     digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:8]
@@ -47,6 +47,7 @@ def compute_text_version(text: str | None, *, prefix: str = "v") -> str:
 
 
 def _is_sensitive_key(key: str) -> bool:
+    """Determina si una clave representa un secreto o credencial que debe redactarse."""
     normalized = str(key).strip().lower()
     if normalized.endswith(SAFE_TOKEN_SUFFIXES):
         return False
@@ -79,7 +80,7 @@ def sanitize_payload(
     capture_content: bool = True,
     _depth: int = 0,
 ) -> Any:
-    """Sanea recursivamente diccionarios, listas y escalares antes de persistirlos en JSONB."""
+    """Sanea recursivamente diccionarios, listas y escalares antes de persistirlos en JSONB (C15)."""
     if _depth >= max_depth:
         return "[max_depth_reached]"
 

@@ -8,6 +8,8 @@ from pydantic import BaseModel, Field
 
 
 class RunSummary(BaseModel):
+    """Resumen consolidado de un run agéntico desde `v_run_summary`."""
+
     run_id: str
     session_id: str
     user_id: str
@@ -37,6 +39,8 @@ class RunSummary(BaseModel):
 
 
 class DailyKPI(BaseModel):
+    """Indicadores diarios agregados (latencia p50/p95, costos y éxito) desde `v_kpi_daily`."""
+
     day: date
     environment: str
     prompt_version: str
@@ -55,6 +59,8 @@ class DailyKPI(BaseModel):
 
 
 class WaterfallSpan(BaseModel):
+    """Span individual con `offset_ms` relativo al inicio de la traza para gráficos waterfall."""
+
     span_id: str
     parent_span_id: str | None = None
     name: str
@@ -74,6 +80,8 @@ class WaterfallSpan(BaseModel):
 
 
 class TraceWaterfall(BaseModel):
+    """Cabecera de traza acompañada de todos sus spans ordenados cronológicamente."""
+
     trace_id: str
     run_id: str
     session_id: str
@@ -96,6 +104,8 @@ class TraceWaterfall(BaseModel):
 
 
 class GovernanceEvent(BaseModel):
+    """Evento inmutable de gobierno y auditoría desde `agent_audit.v_governance_events`."""
+
     audit_id: int
     created_at: datetime
     run_id: str
@@ -115,6 +125,8 @@ class GovernanceEvent(BaseModel):
 
 
 class EvalRunSummary(BaseModel):
+    """Resumen de una corrida offline de evaluación y su resultado de Quality Gate."""
+
     eval_run_id: str
     dataset_version: str
     commit_sha: str
@@ -131,7 +143,7 @@ class EvalRunSummary(BaseModel):
 
 
 class ObservabilityQueryService:
-    """Servicio de lectura tipada para CLI, FastAPI y paneles de Streamlit."""
+    """Servicio de lectura tipada para CLI, FastAPI y tableros de Streamlit (C14/C15)."""
 
     def __init__(
         self,
@@ -140,6 +152,7 @@ class ObservabilityQueryService:
         obs_schema: str = "agent_observability",
         audit_schema: str = "agent_audit",
     ) -> None:
+        """Inicializa el servicio de consultas sobre las vistas de observabilidad y auditoría."""
         self.pool = pool
         self.obs_schema = obs_schema
         self.audit_schema = audit_schema
@@ -152,6 +165,7 @@ class ObservabilityQueryService:
         user_id: str | None = None,
         stop_reason: str | None = None,
     ) -> list[RunSummary]:
+        """Lista ejecuciones recientes filtrables por sesión, usuario o `stop_reason`."""
         clauses: list[str] = []
         params: list[Any] = []
         if session_id:
@@ -187,7 +201,10 @@ class ObservabilityQueryService:
                     params,
                 )
                 cols = [d[0] for d in cur.description]
-                return [RunSummary.model_validate(dict(zip(cols, r))) for r in cur.fetchall()]
+                return [
+                    RunSummary.model_validate(dict(zip(cols, r)))
+                    for r in cur.fetchall()
+                ]
 
     def get_daily_kpis(
         self,
@@ -195,6 +212,7 @@ class ObservabilityQueryService:
         days: int = 30,
         environment: str | None = None,
     ) -> list[DailyKPI]:
+        """Devuelve KPIs diarios de éxito, p50/p95, tokens y costos para los últimos `days` días."""
         clauses = ["day >= CURRENT_DATE - (%s * INTERVAL '1 day')"]
         params: list[Any] = [days]
         if environment:
@@ -219,9 +237,13 @@ class ObservabilityQueryService:
                     params,
                 )
                 cols = [d[0] for d in cur.description]
-                return [DailyKPI.model_validate(dict(zip(cols, r))) for r in cur.fetchall()]
+                return [
+                    DailyKPI.model_validate(dict(zip(cols, r)))
+                    for r in cur.fetchall()
+                ]
 
     def list_traces_by_run(self, run_id: str) -> list[dict[str, Any]]:
+        """Lista todas las trazas técnicas asociadas a un `run_id` (útil en runs reanudados HITL)."""
         with self.pool.connection() as conn:
             with conn.cursor() as cur:
                 cur.execute(
@@ -240,7 +262,7 @@ class ObservabilityQueryService:
                 return [dict(zip(cols, r)) for r in cur.fetchall()]
 
     def get_trace_waterfall(self, trace_id: str) -> TraceWaterfall | None:
-        """Devuelve cabecera de traza y spans ordenados con `offset_ms` listo para Plotly."""
+        """Devuelve la cabecera de traza y sus spans ordenados con `offset_ms` para visualización."""
         with self.pool.connection() as conn:
             with conn.cursor() as cur:
                 cur.execute(
@@ -278,7 +300,9 @@ class ObservabilityQueryService:
                 spans: list[WaterfallSpan] = []
                 for row in cur.fetchall():
                     span_start: datetime = row[4]
-                    offset_ms = max(0.0, round((span_start - trace_start).total_seconds() * 1000.0, 2))
+                    offset_ms = max(
+                        0.0, round((span_start - trace_start).total_seconds() * 1000.0, 2)
+                    )
                     spans.append(
                         WaterfallSpan(
                             span_id=row[0],
@@ -311,6 +335,7 @@ class ObservabilityQueryService:
         event_type: str | None = None,
         decision: str | None = None,
     ) -> list[GovernanceEvent]:
+        """Consulta eventos de auditoría de gobierno filtrables por run, sesión, tipo o decisión."""
         clauses: list[str] = []
         params: list[Any] = []
         if run_id:
@@ -367,6 +392,7 @@ class ObservabilityQueryService:
                 ]
 
     def list_eval_runs(self, *, limit: int = 20) -> list[EvalRunSummary]:
+        """Lista las últimas corridas de evaluación registradas en `agent_observability.eval_runs`."""
         with self.pool.connection() as conn:
             with conn.cursor() as cur:
                 cur.execute(

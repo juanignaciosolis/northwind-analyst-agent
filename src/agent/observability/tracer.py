@@ -42,12 +42,13 @@ _SPAN_STACK: ContextVar[tuple[str, ...]] = ContextVar(
 
 
 def _utc_now() -> datetime:
+    """Devuelve el timestamp actual en UTC."""
     return datetime.now(timezone.utc)
 
 
 @dataclass
 class SpanHandle:
-    """Referencia mutable a un span activo dentro de una traza."""
+    """Referencia mutable a un span activo dentro de una traza (C15)."""
 
     span_id: str
     trace_id: str
@@ -66,9 +67,11 @@ class SpanHandle:
     error_message: str | None = None
 
     def set_attribute(self, key: str, value: Any) -> None:
+        """Agrega o actualiza un atributo puntual del span."""
         self.attributes[key] = value
 
     def set_attributes(self, data: dict[str, Any]) -> None:
+        """Agrega o actualiza múltiples atributos del span."""
         self.attributes.update(data)
 
     def set_llm_usage(
@@ -80,6 +83,7 @@ class SpanHandle:
         output_tokens: int | None,
         cost_usd: float | None = None,
     ) -> None:
+        """Registra proveedor, modelo, tokens y costo en un span `llm_generation`."""
         self.provider = provider
         self.model_name = model_name
         self.input_tokens = input_tokens
@@ -88,6 +92,7 @@ class SpanHandle:
             self.cost_usd = cost_usd
 
     def set_status(self, status: str, error_message: str | None = None) -> None:
+        """Actualiza el estado final del span y su mensaje de error opcional."""
         self.status = status
         if error_message:
             self.error_message = error_message
@@ -95,7 +100,7 @@ class SpanHandle:
 
 @dataclass
 class TraceHandle:
-    """Referencia mutable a la ejecución técnica actual (`trace_id`)."""
+    """Referencia mutable a la ejecución técnica actual (`trace_id`) correlacionada con `run_id` (C15)."""
 
     trace_id: str
     run_id: str
@@ -115,10 +120,12 @@ class TraceHandle:
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def add_human_wait(self, seconds: float) -> None:
+        """Acumula tiempo de espera humana (HITL) separado de la latencia activa."""
         if seconds > 0:
             self.human_wait_ms += round(seconds * 1000.0, 2)
 
     def set_outcome(self, *, stop_reason: str, status: str | None = None) -> None:
+        """Fija el `stop_reason` y el estado final de la traza."""
         self.stop_reason = stop_reason
         if status is not None:
             self.status = status
@@ -136,7 +143,7 @@ class TraceHandle:
         output_tokens: int | None,
         cost_usd: float | None,
     ) -> None:
-        """Agrega tokens y costos exclusivamente desde spans hoja `llm_generation`."""
+        """Agrega tokens y costos exclusivamente desde spans hoja `llm_generation` (sin doble conteo)."""
         if provider:
             self.provider = provider
         if model_name:
@@ -146,18 +153,21 @@ class TraceHandle:
         if output_tokens is not None:
             self.total_output_tokens += int(output_tokens)
         if cost_usd is not None:
-            self.estimated_cost_usd = round((self.estimated_cost_usd or 0.0) + cost_usd, 8)
+            self.estimated_cost_usd = round(
+                (self.estimated_cost_usd or 0.0) + cost_usd, 8
+            )
         elif (input_tokens or 0) > 0 or (output_tokens or 0) > 0:
             self._has_unknown_cost = True
 
     @property
     def current_span_id(self) -> str | None:
+        """Devuelve el `span_id` en el tope de la pila del contexto actual."""
         stack = _SPAN_STACK.get()
         return stack[-1] if stack else None
 
 
 class PostgresTracer:
-    """Tracer estructurado y fail-open respaldado por PostgreSQL (`agent_observability`)."""
+    """Tracer estructurado y fail-open respaldado por PostgreSQL (`agent_observability`) (C15)."""
 
     def __init__(
         self,
@@ -171,6 +181,7 @@ class PostgresTracer:
         policy_version: str = "v1",
         code_version: str = "local",
     ) -> None:
+        """Inicializa el tracer con metadatos de versionado y caché local de tarifas."""
         self.pool = pool
         self.schema = schema
         self.enabled = enabled and pool is not None
@@ -183,22 +194,25 @@ class PostgresTracer:
 
     @property
     def current_trace(self) -> TraceHandle | None:
+        """Devuelve el `TraceHandle` activo en la corrutina/hilo actual."""
         return _CURRENT_TRACE.get()
 
     @property
     def current_trace_id(self) -> str | None:
+        """Devuelve el `trace_id` activo si existe."""
         trace = _CURRENT_TRACE.get()
         return trace.trace_id if trace else None
 
     @property
     def current_span_id(self) -> str | None:
+        """Devuelve el `span_id` activo si existe."""
         stack = _SPAN_STACK.get()
         return stack[-1] if stack else None
 
     def _lookup_pricing(
         self, provider: str | None, model_name: str | None
     ) -> tuple[float, float] | None:
-        """Busca la tarifa activa en `model_pricing`. Devuelve None si no existe (nunca 0)."""
+        """Consulta la tarifa activa en `model_pricing`. Devuelve `None` si no existe (nunca 0)."""
         if not self.enabled or self.pool is None or not provider or not model_name:
             return None
 
@@ -237,6 +251,7 @@ class PostgresTracer:
         input_tokens: int | None,
         output_tokens: int | None,
     ) -> float | None:
+        """Calcula el costo en USD usando tarifas versionadas de `model_pricing`."""
         pricing = self._lookup_pricing(provider, model_name)
         if pricing is None:
             return None
@@ -246,6 +261,7 @@ class PostgresTracer:
         return round(in_cost + out_cost, 8)
 
     def _insert_trace_start(self, trace: TraceHandle) -> None:
+        """Inserta la cabecera inicial de la traza en `agent_observability.traces`."""
         if not self.enabled or self.pool is None:
             return
         safe_meta = sanitize_payload(
@@ -294,13 +310,20 @@ class PostgresTracer:
                 exc,
             )
 
-    def _update_trace_end(self, trace: TraceHandle, ended_at: datetime, active_ms: float) -> None:
+    def _update_trace_end(
+        self, trace: TraceHandle, ended_at: datetime, active_ms: float
+    ) -> None:
+        """Actualiza duración activa, espera HITL, tokens, costo y estado al cerrar la traza."""
         if not self.enabled or self.pool is None:
             return
         safe_meta = sanitize_payload(
             trace.metadata, capture_content=self.capture_content
         )
-        final_cost = None if (trace._has_unknown_cost and trace.estimated_cost_usd is None) else trace.estimated_cost_usd
+        final_cost = (
+            None
+            if (trace._has_unknown_cost and trace.estimated_cost_usd is None)
+            else trace.estimated_cost_usd
+        )
         try:
             with self.pool.connection() as conn:
                 with conn.transaction():
@@ -388,7 +411,9 @@ class PostgresTracer:
                 exc,
             )
 
-    def _update_span_end(self, span: SpanHandle, ended_at: datetime, duration_ms: float) -> None:
+    def _update_span_end(
+        self, span: SpanHandle, ended_at: datetime, duration_ms: float
+    ) -> None:
         """Actualiza métricas, estado y atributos finales del span al cerrar el bloque."""
         if not self.enabled or self.pool is None:
             return

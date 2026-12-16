@@ -1,74 +1,123 @@
+from __future__ import annotations
+
+
 class LLMError(Exception):
-    """Error base de la capa de modelos."""
+    """Excepción base para la capa de proveedores LLM."""
 
-class EmptyPromptError(LLMError):
-    def __init__(self,message = "El prompt del usuario no puede estar vacio"):
-        super().__init__(message)
 
-class TypePromptError(LLMError):
-    def __init__(self,message = "El prompt del usuario debe ser de tipo String"):
-        super().__init__(message)
-
-class ShorterLenghtPromptError(LLMError):
-    def __init__(self,message = "El prompt del usuario es demasiado corto"):
-        super().__init__(message)
-
-class LongerLenghtPromptError(LLMError):
-    def __init__(self,message = "El prompt del usuario es demasiado largo"):
-        super().__init__(message)
-        
-class TemperatureLimitsError(LLMError):
-    def __init__(self,message = "La temperatura debe estar entre 0 y 2"):
-        super().__init__(message)
-
-class TemperatureTypeError(LLMError):
-    def __init__(self,message = "La temperatura debe ser un numero"):
-        super().__init__(message)
-
-class EmptyRespondError(LLMError):
-    def __init__(self,message = "La respuesta del modelo es vacia (None)"):
-        super().__init__(message)
-
+# -----------------------------------------------------------------------------
+# Errores de entrada y configuración (NO se reintentan — C3)
+# -----------------------------------------------------------------------------
 
 class ProviderConfigurationError(LLMError):
-    """Configuración o credenciales inválidas. No se reintenta."""
-    def __init__(self,message = "Configuración o credenciales inválidas"):
+    """Credenciales faltantes, inválidas o configuración incorrecta del proveedor."""
+
+    def __init__(self, message: str = "Configuración o credenciales inválidas"):
         super().__init__(message)
 
 
 class InvalidRequestError(LLMError):
-    """Input inválido. No se reintenta."""
-    def __init__(self,message = "Input inválido"):
+    """Solicitud o parámetro inválido enviado al proveedor."""
+
+    def __init__(self, message: str = "Input inválido"):
         super().__init__(message)
+
+
+class EmptyPromptError(InvalidRequestError):
+    """El mensaje del usuario está vacío o solo contiene espacios."""
+
+    def __init__(self, message: str = "El prompt del usuario no puede estar vacío"):
+        super().__init__(message)
+
+
+class TypePromptError(InvalidRequestError):
+    """El mensaje del usuario no es una cadena de texto."""
+
+    def __init__(self, message: str = "El prompt del usuario debe ser de tipo String"):
+        super().__init__(message)
+
+
+class ShorterLenghtPromptError(InvalidRequestError):
+    """El mensaje del usuario es más corto que el mínimo permitido."""
+
+    def __init__(self, message: str = "El prompt del usuario es demasiado corto"):
+        super().__init__(message)
+
+
+class LongerLenghtPromptError(InvalidRequestError):
+    """El mensaje del usuario excede el máximo de caracteres permitido."""
+
+    def __init__(self, message: str = "El prompt del usuario es demasiado largo"):
+        super().__init__(message)
+
+
+class TemperatureLimitsError(InvalidRequestError):
+    """La temperatura está fuera del rango válido [0, 2]."""
+
+    def __init__(self, message: str = "La temperatura debe estar entre 0 y 2"):
+        super().__init__(message)
+
+
+class TemperatureTypeError(InvalidRequestError):
+    """La temperatura no es un valor numérico."""
+
+    def __init__(self, message: str = "La temperatura debe ser un número"):
+        super().__init__(message)
+
 
 class InvalidProviderResponseError(LLMError):
-    """El proveedor respondió, pero no cumplió el contrato."""
-    def __init__(self,message = "El proveedor respondió, pero no cumplió el contrato"):
+    """El proveedor respondió, pero la salida no cumple el contrato esperado."""
+
+    def __init__(
+        self,
+        message: str = "El proveedor respondió, pero no cumplió el contrato",
+    ):
         super().__init__(message)
+
+
+class EmptyRespondError(InvalidProviderResponseError):
+    """El proveedor devolvió una respuesta vacía."""
+
+    def __init__(self, message: str = "La respuesta del modelo es vacía (None)"):
+        super().__init__(message)
+
+
+class PartialStreamError(LLMError):
+    """El stream falló después de haber emitido fragmentos parciales."""
+
+    def __init__(
+        self,
+        message: str = "El stream falló después de emitir contenido.",
+    ):
+        super().__init__(message)
+
+
+# -----------------------------------------------------------------------------
+# Errores transitorios (SÍ admiten retry limitado con backoff — C3)
+# -----------------------------------------------------------------------------
 
 class TransientProviderError(LLMError):
-    """Falla temporal. Puede reintentarse con límites."""
-    def __init__(self,message = "Falla temporal"):
+    """Falla temporal del proveedor (5xx, caída de red). Puede reintentarse."""
+
+    def __init__(self, message: str = "Falla temporal del proveedor"):
         super().__init__(message)
 
+
 class RateLimitError(TransientProviderError):
-    """Límite temporal de uso."""
-    def __init__(self,message = "Limite temporal de uso"):
+    """Límite temporal de tasa o cuota (HTTP 429)."""
+
+    def __init__(self, message: str = "Límite temporal de uso"):
         super().__init__(message)
 
 
 class ProviderTimeoutError(TransientProviderError):
-    """La llamada superó el tiempo permitido."""
-    def __init__(self,message = "La llamada supero el tiempo permitido"):
-        super().__init__(message)
+    """La llamada al proveedor superó el timeout configurado."""
 
-class PartialStreamError(LLMError):
-    """El stream falló después de emitir contenido."""
-    def __init__(self,message = "El stream falló después de emitir contenido."):
+    def __init__(self, message: str = "La llamada superó el tiempo permitido"):
         super().__init__(message)
 
 
-RETRYABLE_ERRORS = (
+RETRYABLE_ERRORS: tuple[type[Exception], ...] = (
     RateLimitError,
     ProviderTimeoutError,
     TransientProviderError,

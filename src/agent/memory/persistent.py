@@ -9,9 +9,6 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
 
-from src.utils.database import create_db_pool  # ajusta al nombre de tu módulo/función de pool
-
-
 ALLOWED_MEMORY_KINDS: set[str] = {
     "user_preference",
     "business_rule",
@@ -23,6 +20,8 @@ ALLOWED_MEMORY_KINDS: set[str] = {
 
 @dataclass(frozen=True)
 class MemoryScope:
+    """Frontera de aislamiento por usuario, proyecto, curso y sesión (C10)."""
+
     user_id: str
     project_id: str = ""
     course_id: str = ""
@@ -31,6 +30,8 @@ class MemoryScope:
 
 @dataclass(frozen=True)
 class MemoryCandidate:
+    """Candidato de memoria con provenance, confianza, vigencia y flags de política (C10)."""
+
     kind: str
     key: str
     value: Any
@@ -46,11 +47,14 @@ class MemoryCandidate:
 
 @dataclass(frozen=True)
 class WriteDecision:
+    """Resultado del Write Gate de memoria persistente."""
+
     allowed: bool
     reason: str
 
 
 def _validate_kind(kind: Any) -> str:
+    """Valida que `kind` pertenezca al catálogo permitido."""
     if not isinstance(kind, str) or not kind.strip():
         raise ValueError(
             f"El tipo de memoria ('kind') es obligatorio. Válidos: {sorted(ALLOWED_MEMORY_KINDS)}."
@@ -64,7 +68,7 @@ def _validate_kind(kind: Any) -> str:
 
 
 def evaluate_write(candidate: MemoryCandidate) -> WriteDecision:
-    """Evalúa si un candidato cumple las reglas de persistencia durable."""
+    """Write Gate: decide si un candidato cumple las reglas de persistencia durable (C10)."""
     if not candidate.persist_allowed:
         return WriteDecision(False, "Persistencia deshabilitada para este candidato.")
     if candidate.sensitive:
@@ -84,15 +88,17 @@ def evaluate_write(candidate: MemoryCandidate) -> WriteDecision:
     return WriteDecision(True, "Aprobado para persistencia.")
 
 
-def _normalize_json_payload(value: Any) -> dict[str, Any] | list[Any] | str | int | float | bool | None:
-    """Garantiza un valor compatible con JSONB (envolviendo escalares si hace falta)."""
+def _normalize_json_payload(
+    value: Any,
+) -> dict[str, Any] | list[Any] | str | int | float | bool | None:
+    """Garantiza un valor compatible con columnas JSONB de PostgreSQL."""
     if value is None or isinstance(value, (dict, list, str, int, float, bool)):
         return value
     return str(value)
 
 
 class PostgresMemoryStore:
-    """Almacén persistente de memoria del agente sobre `agent_memory.memory`."""
+    """Persistent Memory estructurada con aislamiento por scope, TTL y `supersedes` (C10)."""
 
     def __init__(self, pool: ConnectionPool, schema: str = "agent_memory") -> None:
         self.pool = pool
@@ -102,6 +108,7 @@ class PostgresMemoryStore:
         return f"{self.schema}.memory"
 
     def write(self, scope: MemoryScope, candidate: MemoryCandidate) -> dict[str, Any]:
+        """Valida con `evaluate_write` e inserta una nueva memoria activa en PostgreSQL."""
         decision = evaluate_write(candidate)
         if not decision.allowed:
             raise ValueError(f"Memoria rechazada: {decision.reason}")
@@ -133,24 +140,10 @@ class PostgresMemoryStore:
             )
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NULL, 'active')
             RETURNING
-                memory_id,
-                user_id,
-                project_id,
-                course_id,
-                session_id,
-                kind,
-                key,
-                value_json,
-                source,
-                confidence,
-                priority,
-                created_at,
-                updated_at,
-                expires_at,
-                supersedes,
-                status;
+                memory_id, user_id, project_id, course_id, session_id,
+                kind, key, value_json, source, confidence, priority,
+                created_at, updated_at, expires_at, supersedes, status;
         """
-
         params = (
             memory_id,
             scope.user_id,
@@ -183,6 +176,7 @@ class PostgresMemoryStore:
         kinds: set[str] | None = None,
         limit: int = 5,
     ) -> list[dict[str, Any]]:
+        """Retrieve Gate: recupera memorias activas y vigentes aisladas estrictamente al `scope`."""
         table = self._table_ref()
         now = datetime.now(timezone.utc)
 
@@ -219,22 +213,9 @@ class PostgresMemoryStore:
 
         sql_query = f"""
             SELECT
-                memory_id,
-                user_id,
-                project_id,
-                course_id,
-                session_id,
-                kind,
-                key,
-                value_json,
-                source,
-                confidence,
-                priority,
-                created_at,
-                updated_at,
-                expires_at,
-                supersedes,
-                status
+                memory_id, user_id, project_id, course_id, session_id,
+                kind, key, value_json, source, confidence, priority,
+                created_at, updated_at, expires_at, supersedes, status
             FROM {table}
             WHERE {" AND ".join(clauses)}
             ORDER BY priority DESC, confidence DESC, updated_at DESC
@@ -254,6 +235,7 @@ class PostgresMemoryStore:
         scope: MemoryScope,
         candidate: MemoryCandidate,
     ) -> dict[str, Any]:
+        """Reemplaza atómicamente una memoria activa marcando la anterior como `superseded`."""
         decision = evaluate_write(candidate)
         if not decision.allowed:
             raise ValueError(f"Nueva memoria rechazada: {decision.reason}")
@@ -279,8 +261,7 @@ class PostgresMemoryStore:
                     """,
                     (old_memory_id, scope.user_id, scope.project_id, scope.course_id),
                 )
-                existing = cur.fetchone()
-                if not existing:
+                if not cur.fetchone():
                     raise LookupError(
                         f"No se encontró memoria activa '{old_memory_id}' para el scope indicado."
                     )
@@ -298,41 +279,15 @@ class PostgresMemoryStore:
                 cur.execute(
                     f"""
                     INSERT INTO {table} (
-                        memory_id,
-                        user_id,
-                        project_id,
-                        course_id,
-                        session_id,
-                        kind,
-                        key,
-                        value_json,
-                        source,
-                        confidence,
-                        priority,
-                        created_at,
-                        updated_at,
-                        expires_at,
-                        supersedes,
-                        status
+                        memory_id, user_id, project_id, course_id, session_id,
+                        kind, key, value_json, source, confidence, priority,
+                        created_at, updated_at, expires_at, supersedes, status
                     )
                     VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'active')
                     RETURNING
-                        memory_id,
-                        user_id,
-                        project_id,
-                        course_id,
-                        session_id,
-                        kind,
-                        key,
-                        value_json,
-                        source,
-                        confidence,
-                        priority,
-                        created_at,
-                        updated_at,
-                        expires_at,
-                        supersedes,
-                        status;
+                        memory_id, user_id, project_id, course_id, session_id,
+                        kind, key, value_json, source, confidence, priority,
+                        created_at, updated_at, expires_at, supersedes, status;
                     """,
                     (
                         new_id,
@@ -359,6 +314,7 @@ class PostgresMemoryStore:
         return dict(new_row) if new_row else {}
 
     def delete(self, memory_id: str, scope: MemoryScope) -> bool:
+        """Realiza borrado lógico (`status = 'deleted'`) respetando el scope."""
         now = datetime.now(timezone.utc)
         table = self._table_ref()
 
@@ -381,76 +337,3 @@ class PostgresMemoryStore:
             conn.commit()
 
         return updated
-
-
-def main() -> None:
-    pool = create_db_pool()
-    try:
-        store = PostgresMemoryStore(pool=pool, schema="agent_memory")
-        scope = MemoryScope(
-            user_id="test_user",
-            project_id="northwind",
-            course_id="",
-            session_id="",
-        )
-
-        # 1. Probar rechazo de política (no durable / sensible)
-        bad_candidate = MemoryCandidate(
-            kind="user_preference",
-            key="temp_filter",
-            value="solo hoy",
-            durable=False,
-        )
-        decision = evaluate_write(bad_candidate)
-        assert not decision.allowed, "Debería rechazar durable=False"
-        print(f"[OK] Política rechazó candidato no durable: {decision.reason}")
-
-        # 2. Guardar memoria válida (write)
-        candidate_v1 = MemoryCandidate(
-            kind="kpi_definition",
-            key="net_revenue_formula",
-            value={"formula": "SUM(UnitPrice * Quantity * (1 - Discount))", "currency": "USD"},
-            source="user_explicit",
-            confidence=0.95,
-            priority=8,
-        )
-        saved_v1 = store.write(scope=scope, candidate=candidate_v1)
-        mem_id_v1 = saved_v1["memory_id"]
-        print(f"[OK] Memoria guardada: memory_id={mem_id_v1}, key={saved_v1['key']}")
-
-        # 3. Recuperar memoria (retrieve)
-        found = store.retrieve(scope=scope, query="net_revenue")
-        assert len(found) == 1 and found[0]["memory_id"] == mem_id_v1
-        print(f"[OK] Memoria recuperada: {found[0]['value_json']}")
-
-        # 4. Reemplazar atómicamente (supersede)
-        candidate_v2 = MemoryCandidate(
-            kind="kpi_definition",
-            key="net_revenue_formula",
-            value={"formula": "SUM(ExtendedPrice)", "currency": "USD"},
-            source="user_correction",
-            confidence=1.0,
-            priority=9,
-        )
-        saved_v2 = store.supersede(old_memory_id=mem_id_v1, scope=scope, candidate=candidate_v2)
-        mem_id_v2 = saved_v2["memory_id"]
-        assert saved_v2["supersedes"] == mem_id_v1
-        print(f"[OK] Memoria reemplazada: nuevo memory_id={mem_id_v2}, supersedes={saved_v2['supersedes']}")
-
-        # Verificar que retrieve solo traiga la activa (v2)
-        active_after = store.retrieve(scope=scope, query="net_revenue")
-        assert len(active_after) == 1 and active_after[0]["memory_id"] == mem_id_v2
-        print(f"[OK] Solo queda activa la v2: {active_after[0]['value_json']}")
-
-        # 5. Borrado lógico (delete) para dejar limpio
-        deleted = store.delete(memory_id=mem_id_v2, scope=scope)
-        assert deleted is True
-        assert store.retrieve(scope=scope) == []
-        print("[OK] Borrado lógico completado y scope limpio.")
-
-    finally:
-        pool.close()
-
-
-if __name__ == "__main__":
-    main()

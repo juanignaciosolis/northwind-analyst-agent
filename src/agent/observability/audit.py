@@ -26,7 +26,7 @@ AuditOutcome = Literal["ok", "failed", "blocked", "pending", "rejected"]
 
 
 class AuditEventInput(BaseModel):
-    """Contrato estructurado de un evento auditable de gobierno."""
+    """Contrato estructurado de un evento auditable de gobierno (C15)."""
 
     run_id: str = Field(min_length=1)
     session_id: str = Field(min_length=1)
@@ -45,7 +45,7 @@ class AuditEventInput(BaseModel):
 
 
 class PostgresAuditStore:
-    """Almacén durable y append-only de eventos de gobierno en `agent_audit.audit_events`."""
+    """Almacén durable y append-only de eventos de gobierno en `agent_audit.audit_events` (C15)."""
 
     def __init__(
         self,
@@ -54,6 +54,7 @@ class PostgresAuditStore:
         schema: str = "agent_audit",
         fail_closed: bool = False,
     ) -> None:
+        """Inicializa el store de auditoría sobre el pool con permisos de escritura."""
         self.pool = pool
         self.schema = schema
         self.fail_closed = fail_closed

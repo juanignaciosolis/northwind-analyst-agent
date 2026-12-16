@@ -9,32 +9,35 @@ from google.genai import types
 from psycopg_pool import ConnectionPool
 
 from src.settings import settings
-from src.utils.database import create_db_pool
-
 
 Role = Literal["user", "assistant"]
 
 DEFAULT_SUMMARY_MODEL = "gemini-3.1-flash-lite"
 DEFAULT_SUMMARY_SYSTEM = (
-    "Eres un asistente de compactación de historial de conversacion "
-    "Tu objetivo es crea un resumen breve, preciso y factual con los datos proporcioandos."
-    "Conserva tablas, métricas, filtros, decisiones y hallazgos clave;"
-    "omite saludos y relleno."
+    "Eres un asistente de compactación de historial de conversación. "
+    "Tu objetivo es crear un resumen breve, preciso y factual con los datos proporcionados. "
+    "Conserva tablas, métricas, filtros, decisiones y hallazgos clave; "
+    "omite saludos y relleno. "
     "Responde solo con el resumen."
 )
 
 
 @dataclass
 class Message:
+    """Turno individual del historial conversacional (C3/C10)."""
+
     role: Role
     content: str
 
     def to_dict(self) -> dict[str, str]:
+        """Serializa el mensaje a diccionario `{role, content}`."""
         return {"role": self.role, "content": self.content}
 
 
 @dataclass
 class Conversation:
+    """Conversational Memory respaldada por PostgreSQL con compactación acumulativa (C10)."""
+
     session_id: str
     pool: ConnectionPool
     schema: str = "agent_memory"
@@ -121,17 +124,18 @@ class Conversation:
                     """,
                     (self.session_id,),
                 )
-                cargados: list[Message] = []
+                loaded_messages: list[Message] = []
                 for msg_role, msg_content in cur.fetchall():
                     if msg_role in ("user", "assistant"):
-                        cargados.append(
+                        loaded_messages.append(
                             Message(role=msg_role, content=str(msg_content or ""))
                         )
-                self.messages = cargados
+                self.messages = loaded_messages
 
         return True
 
     def _get_client(self) -> genai.Client:
+        """Instancia bajo demanda el cliente de Gemini usado para compactar historial."""
         if self._genai_client is None:
             self._genai_client = genai.Client(api_key=settings.gemini_api_key_value())
         return self._genai_client
@@ -145,6 +149,7 @@ class Conversation:
         max_output_tokens: int,
         retries: int = 2,
     ) -> str:
+        """Genera el resumen acumulativo de mensajes antiguos con backoff simple."""
         client = self._get_client()
         config = types.GenerateContentConfig(
             system_instruction=DEFAULT_SUMMARY_SYSTEM,
@@ -169,7 +174,7 @@ class Conversation:
         raise RuntimeError(f"Error al generar resumen con Gemini ({model})") from last_exc
 
     def add(self, role: Role, content: str) -> None:
-        """Agrega un mensaje a la ventana activa y lo persiste en `conversation_messages`."""
+        """Agrega un turno a la ventana activa y lo persiste en `conversation_messages`."""
         self.messages.append(Message(role=role, content=content))
         if self.auto_save:
             with self.pool.connection() as conn:
@@ -202,12 +207,13 @@ class Conversation:
                         )
 
     def recent(self, max_messages: int = 10) -> list[Message]:
+        """Devuelve los últimos `max_messages` turnos de la ventana activa."""
         if max_messages <= 0:
             return []
         return self.messages[-max_messages:]
 
     def as_dicts(self, max_messages: int = 10) -> list[dict[str, str]]:
-        """Devuelve el resumen (con rol 'assistant' si existe) + los últimos `max_messages` mensajes."""
+        """Devuelve el resumen previo (si existe) seguido de los últimos `max_messages` turnos."""
         items: list[dict[str, str]] = []
 
         clean_summary = self.summary.strip()
@@ -231,7 +237,7 @@ class Conversation:
         max_output_tokens: int = 384,
         temperature: float = 0.0,
     ) -> dict[str, Any]:
-        """Compacta mensajes antiguos encadenándolos con `self.summary` y marca `is_compacted = TRUE` en PostgreSQL."""
+        """Compacta mensajes antiguos en `self.summary` y marca `is_compacted = TRUE` en PostgreSQL."""
         if keep_last < 0 or summary_item_chars <= 0:
             raise ValueError("keep_last debe ser >= 0 y summary_item_chars > 0")
 
@@ -335,96 +341,3 @@ class Conversation:
                         f"DELETE FROM {self.schema}.conversations WHERE session_id = %s;",
                         (self.session_id,),
                     )
-
-
-def _mostrar_todos_los_mensajes(titulo: str, mensajes: list[Message]) -> None:
-    print(f"\n{'#' * 80}")
-    print(f"  {titulo} (Total: {len(mensajes)} mensajes)")
-    print(f"{'#' * 80}")
-    for i, m in enumerate(mensajes, start=1):
-        print(f"  #{i:02d} [{m.role}]: {m.content}")
-
-
-def _mostrar_resultado_compactacion(
-    etiqueta: str,
-    resumen_previo: str,
-    mensajes_que_van_a_resumen: list[Message],
-    resumen_resultante: str,
-    diez_mensajes_activos: list[dict[str, str]],
-) -> None:
-    print(f"\n{'=' * 80}")
-    print(f"  {etiqueta}")
-    print(f"{'=' * 80}")
-
-    print("\n1) LO QUE SE LE PASA AL MODELO RESUMIDOR:")
-    print(f"   - Resumen previo: {resumen_previo if resumen_previo else '(ninguno)'}")
-    print(f"   - Mensajes viejos que salen de los últimos 10 ({len(mensajes_que_van_a_resumen)}):")
-    for m in mensajes_que_van_a_resumen:
-        print(f"       * [{m.role}] {m.content}")
-
-    print("\n2) RESUMEN RESULTANTE:")
-    print(f"   {resumen_resultante}")
-
-    print(f"\n3) VENTANA ACTIVA — SIEMPRE LOS ÚLTIMOS 10 MENSAJES ({len(diez_mensajes_activos)}):")
-    for i, item in enumerate(diez_mensajes_activos, start=1):
-        print(f"   {i:02d}. {item}")
-
-
-if __name__ == "__main__":
-    pool = create_db_pool(read_only=False)
-    try:
-        conv = Conversation(
-            session_id="chat-pg-test-01",
-            pool=pool,
-            schema="agent_memory",
-            user_id="test_user",
-        )
-        conv.clear()
-
-        bloque_1: list[tuple[Role, str]] = [
-            ("user", "Analicemos las ventas de 2025 considerando solo operaciones confirmadas."),
-            ("assistant", "Las ventas confirmadas de 2025 suman $48.200.000 en 12.430 operaciones."),
-            ("user", "¿Qué rubro vendió más y cuál fue su margen bruto?"),
-            ("assistant", "El rubro de electrónica lideró con $19.500.000 (40,5%) y un margen bruto del 28,4%."),
-            ("user", "Excluye devoluciones y compara el tercer trimestre contra el cuarto."),
-            ("assistant", "Sin devoluciones, el cuarto trimestre creció un 14,2% frente al tercero ($14.100.000 contra $12.345.000)."),
-            ("user", "¿Cómo fue el ticket promedio por canal de venta?"),
-            ("assistant", "El canal online tuvo un ticket promedio de $3.850 y las sucursales $4.120."),
-            ("user", "Decime los tres productos con más unidades vendidas."),
-            ("assistant", "Los tres primeros fueron teclado mecánico (4.200 unidades), mouse inalámbrico (3.890) y hub USB-C (3.110)."),
-            ("user", "¿Faltó stock de alguno de esos tres productos?"),
-            ("assistant", "Sí, el hub USB-C tuvo faltante de stock durante 9 días en noviembre."),
-            ("user", "¿Qué margen dejaron los accesorios frente a los periféricos?"),
-            ("assistant", "Los accesorios dejaron un 31,0% de margen y los periféricos un 26,8%."),
-        ]
-
-        for role, content in bloque_1:
-            conv.add(role, content)
-
-        _mostrar_todos_los_mensajes("TODOS LOS MENSAJES DEL BLOQUE 1 (#01 al #14)", conv.messages)
-
-        prev_1 = conv.summary
-        van_a_resumen_1 = conv.messages[:-10]
-        conv.compact(keep_last=10)
-
-        _mostrar_resultado_compactacion(
-            etiqueta="PRIMERA COMPACTACIÓN (#01-#04 al resumen | #05-#14 quedan en los 10)",
-            resumen_previo=prev_1,
-            mensajes_que_van_a_resumen=van_a_resumen_1,
-            resumen_resultante=conv.summary,
-            diez_mensajes_activos=conv.as_dicts(10),
-        )
-
-        # Verificar recarga desde PostgreSQL
-        conv_reloaded = Conversation(
-            session_id="chat-pg-test-01",
-            pool=pool,
-            schema="agent_memory",
-            user_id="test_user",
-        )
-        assert len(conv_reloaded.messages) == 10
-        assert conv_reloaded.summary == conv.summary
-        print("\n[OK] Recarga de sesión desde PostgreSQL verificada correctamente.")
-        conv_reloaded.clear()
-    finally:
-        pool.close()

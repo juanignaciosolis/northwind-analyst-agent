@@ -1,13 +1,20 @@
-from pydantic import Field, SecretStr, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
-from typing import Literal
+from __future__ import annotations
+
+from functools import lru_cache
 from pathlib import Path
+from typing import Literal
+
+from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
+AppEnv = Literal["development", "testing", "production"]
+ProviderName = Literal["GEMINI", "OPENAI", "FAKE"]
+
 
 class Settings(BaseSettings):
-    """Configuración validada de la aplicación."""
+    """Configuración centralizada y validada de la aplicación (C3)."""
 
     model_config = SettingsConfigDict(
         extra="ignore",
@@ -16,100 +23,109 @@ class Settings(BaseSettings):
         env_file=BASE_DIR / ".env",
     )
 
-    app_env: Literal["development", "testing", "production"] = "development"
+    # Entorno y proveedor LLM
+    app_env: AppEnv = "development"
+    default_provider: ProviderName = "GEMINI"
     gemini_api_key: SecretStr | None = None
     openai_api_key: SecretStr | None = None
     gemini_default_model: str = "gemini-3.1-flash-lite"
     openai_default_model: str = "gpt-4o-mini"
-    default_provider: str = "GEMINI"
 
+    # PostgreSQL (administrativo para memoria, observabilidad, auditoría y evals)
+    db_host: str = "localhost"
+    db_port: int = 5432
+    db_name: str = "Northwind"
     db_user: str = "postgres"
     db_password: SecretStr | None = None
-    db_name: str = "Northwind"
-    db_port: int = 5432
-    db_host: str = "localhost"
 
+    # PostgreSQL (solo lectura para consultas analíticas sobre northwind)
     db_ro_user: str = "northwind_readonly"
     db_ro_password: SecretStr | None = None
 
+    # Pool de conexiones
     db_pool_min_connections: int = 2
     db_pool_max_connections: int = 10
     db_pool_timeout_seconds: int = 30
 
+    # Artefactos y reportes
     charts_dir: Path | None = None
     artifacts_dir: Path | None = None
     report_logo_path: Path | None = None
     report_max_blocks: int = 6
 
+    # Resiliencia, timeouts y concurrencia (C3)
     request_timeout_seconds: float = Field(default=20.0, gt=0)
     max_retries: int = Field(default=2, ge=0, le=8)
     retry_base_delay_seconds: float = Field(default=0.25, ge=0)
     max_concurrency: int = Field(default=3, ge=1, le=32)
     history_max_turns: int = Field(default=6, ge=1, le=50)
 
-    budget: float = Field(default=1.27, ge=0, lt=5)
+    # Presupuesto y tarifas de referencia (USD por millón de tokens)
+    budget: float = Field(default=1.27, ge=0)
     gemini_input_usd_per_million: float = Field(default=0.25, ge=0)
     gemini_output_usd_per_million: float = Field(default=1.50, ge=0)
     openai_input_usd_per_million: float = Field(default=0.15, ge=0)
     openai_output_usd_per_million: float = Field(default=0.60, ge=0)
 
-    # Observabilidad, auditoría y versionado
+    # Observabilidad, auditoría y versionado (C15)
     observability_enabled: bool = True
     observability_capture_content: bool = True
     policy_version: str = "v1"
     prompt_version: str = "v1"
     code_version: str = "local"
 
+    # Juez LLM opcional para evals
     gemini_judge_model: str = "gemini-2.5-pro"
     gemini_judge_input_usd_per_million: float | None = Field(default=None, ge=0)
     gemini_judge_output_usd_per_million: float | None = Field(default=None, ge=0)
 
-    @property
-    def opneai_output_usd_per_million(self) -> float:
-        """Alias de compatibilidad para código legado (ej. src/utils/tokenomics.py)."""
-        return self.openai_output_usd_per_million
+    @field_validator("default_provider", mode="before")
+    @classmethod
+    def _normalize_provider(cls, value: str) -> str:
+        """Normaliza el nombre del proveedor a mayúsculas."""
+        return str(value).strip().upper()
 
     @model_validator(mode="after")
-    def validate_provider(self):
-        """Impide activar un llm sin configurar un provider válido."""
-        if self.default_provider not in ("GEMINI", "OPENAI"):
-            raise ValueError("requiere PROVIDER")
-        return self
-
-    @model_validator(mode="after")
-    def validate_db_credentials(self):
-        """Verifica credenciales de la base de datos."""
+    def validate_db_credentials(self) -> "Settings":
+        """Verifica credenciales de PostgreSQL fuera de entornos de prueba."""
+        if self.app_env == "testing":
+            return self
         if not self.db_host:
-            raise ValueError("requiere HOST")
+            raise ValueError("Se requiere DB_HOST")
         if not self.db_user:
-            raise ValueError("requiere USER")
+            raise ValueError("Se requiere DB_USER")
         if not self.db_password:
-            raise ValueError("requiere PASSWORD")
+            raise ValueError("Se requiere DB_PASSWORD")
         if not self.db_name:
-            raise ValueError("requiere DB NAME")
+            raise ValueError("Se requiere DB_NAME")
         if not self.db_port:
-            raise ValueError("requiere DB PORT")
+            raise ValueError("Se requiere DB_PORT")
         return self
 
     @model_validator(mode="after")
-    def validate_live_mode(self):
-        """Impide activar un llm sin configurar una credencial."""
+    def validate_live_mode(self) -> "Settings":
+        """Impide activar un proveedor cloud sin su API key configurada."""
+        if self.app_env == "testing" or self.default_provider == "FAKE":
+            return self
         if self.default_provider == "GEMINI" and self.gemini_api_key is None:
-            raise ValueError("PROVIDER=GEMINI requiere GEMINI_API_KEY")
-        elif self.default_provider == "OPENAI" and self.openai_api_key is None:
-            raise ValueError("PROVIDER=OPENAI requiere OPENAI_API_KEY")
+            raise ValueError("DEFAULT_PROVIDER=GEMINI requiere GEMINI_API_KEY")
+        if self.default_provider == "OPENAI" and self.openai_api_key is None:
+            raise ValueError("DEFAULT_PROVIDER=OPENAI requiere OPENAI_API_KEY")
         return self
 
     @classmethod
-    def from_env(cls, env_path: str | Path | None = None):
+    def from_env(cls, env_path: str | Path | None = None) -> "Settings":
+        """Carga una instancia de Settings desde un archivo .env específico."""
         path = Path(env_path) if env_path is not None else None
         values = {"_env_file": path} if path is not None and path.exists() else {}
         return cls(**values)
 
     def gemini_api_key_value(self) -> str | None:
+        """Devuelve el valor en texto plano de GEMINI_API_KEY."""
         return self.gemini_api_key.get_secret_value() if self.gemini_api_key else None
 
     def api_key_value(self, provider: str | None = None) -> str | None:
+        """Devuelve la API key correspondiente al proveedor solicitado."""
         target = (provider or self.default_provider).upper()
         if target == "GEMINI":
             return self.gemini_api_key.get_secret_value() if self.gemini_api_key else None
@@ -118,15 +134,15 @@ class Settings(BaseSettings):
         return None
 
     def get_db_password(self) -> str | None:
-        if self.db_password:
-            return self.db_password.get_secret_value()
-        return None
+        """Devuelve la contraseña administrativa de PostgreSQL."""
+        return self.db_password.get_secret_value() if self.db_password else None
 
     def get_db_ro_password(self) -> str | None:
+        """Devuelve la contraseña del usuario de solo lectura de PostgreSQL."""
         return self.db_ro_password.get_secret_value() if self.db_ro_password else None
 
     def safe_dict(self) -> dict:
-        """Devuelve configuración apta para logs, sin revelar keys ni passwords."""
+        """Devuelve la configuración apta para logs sin exponer credenciales."""
         data = self.model_dump(
             exclude={"gemini_api_key", "openai_api_key", "db_password", "db_ro_password"}
         )
@@ -134,17 +150,14 @@ class Settings(BaseSettings):
         data["openai_api_key"] = "***configurada***" if self.openai_api_key else None
         data["db_password"] = "***configurada***" if self.db_password else None
         data["db_ro_password"] = "***configurada***" if self.db_ro_password else None
-
         return data
 
 
-settings = Settings()
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    """Devuelve la instancia singleton de configuración validada."""
+    return Settings()
 
-if __name__ == "__main__":
-    print("Buscando .env en:", BASE_DIR / ".env", "Existe:", (BASE_DIR / ".env").exists())
-    print(settings.db_user)
-    print(settings.default_provider)
-    print(settings.gemini_api_key)
-    print(settings.safe_dict())
-    print(settings.api_key_value())
-    print(settings.get_db_password())
+
+# Instancia por defecto para compatibilidad con imports existentes
+settings = get_settings()
