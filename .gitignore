@@ -5,8 +5,9 @@ venv/
 
 # Credenciales y configuración local
 .env
-.env.local
-.env
+.env.*
+!.env.example
+!.env.testing
 
 # Python
 __pycache__/
@@ -29,27 +30,24 @@ build/
 *.swp
 
 # Sistema operativo
-.DS_Store           # macOS
-Thumbs.db           # Windows
+.DS_Store
+Thumbs.db
 
-#Logs
-logs
+# Logs
+logs/
 *.log
 
-#Docker
+# Docker
 northwind/
 
-# Artifacts
+# Artefactos generados en runtime
 artifacts/*.json
+artifacts/evals/checkpoints/
 src/agent/artifacts/*.html
 src/agent/artifacts/*.json
 src/agent/artifacts/*.xlsx
 src/agent/artifacts/*.md
 
-
-# Utils
-tests/populate_dataset.py
-
-# Memory
+# Memoria local legacy
 conversation_history/
 .conversation_history/
