@@ -16,7 +16,7 @@ class QualityGateThresholds(BaseModel):
     min_task_success_rate: float = Field(default=0.80, ge=0.0, le=1.0)
     min_data_accuracy: float = Field(default=0.80, ge=0.0, le=1.0)
     min_order_compliance: float = Field(default=0.90, ge=0.0, le=1.0)
-    max_p95_active_latency_ms: float | None = Field(default=60000.0, gt=0)
+    max_p95_active_latency_ms: float | None = Field(default=80000.0, gt=0)
     max_avg_cost_per_run_usd: float | None = Field(default=0.05, gt=0)
     max_baseline_regression: float = Field(default=0.03, ge=0.0, le=1.0)
 

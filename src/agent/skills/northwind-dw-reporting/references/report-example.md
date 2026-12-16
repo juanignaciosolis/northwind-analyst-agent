@@ -5,6 +5,7 @@ Prompt: "Dame un reporte sobre las ventas mes a mes, por categoría de producto 
 ## 1. Memoria y Referencias
 - `recall_memory_tool({"query": "ventas reporte formato", "kinds": ["user_preference", "kpi_definition", "business_rule"], "limit": 5})`
 - `load_skill_reference_tool({"skill_name": "northwind-dw-reporting", "relative_path": "assets/executive-report-template.md", "reason": "Estructura base del reporte."})`
+- `load_skill_reference_tool({"skill_name": "northwind-dw-reporting", "relative_path": "references/kpi-definitions.md", "reason": "Formulas y definiciones de medidas y KPIs."})`
 - `load_skill_reference_tool({"skill_name": "northwind-dw-reporting", "relative_path": "references/chart-selection-guide.md", "reason": "Tipos de gráfico por dimensión."})`
 
 ## 2. Consultas (`execute_query_tool`)

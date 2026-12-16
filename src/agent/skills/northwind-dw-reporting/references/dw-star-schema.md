@@ -1,19 +1,28 @@
 # Esquema Snowflake Northwind DW (PostgreSQL)
 
 ## Ventanas de Tiempo y Fechas Relativas
-
-- Cuando el usuario mencione en su consulta períodos relativos, actuales o extremos como ser "último período", "último mes", "último año", "primer período", "primer mes", "primer año", "corriente", "actual" o "rango total" no uses `CURRENT_DATE` ni fechas fijas; calculá el extremo correspondiente con `MIN` o `MAX` sobre las fechas que tienen ventas registradas en `sales` (por ejemplo, `MIN(OrderDateKey)` / `MAX(OrderDateKey)` en `sales`).
+- Cuando el usuario mencione períodos relativos, actuales, extremos o ventanas móviles como "último período", "último mes", "último año", "últimos 2 años", "primer período", "primer mes", "primer año", "corriente", "actual" o "rango total", no uses `CURRENT_DATE` ni fechas fijas; calculá el extremo correspondiente con `MIN` o `MAX` sobre las fechas que tienen ventas registradas en `sales` (por ejemplo, `MIN(OrderDateKey)` / `MAX(OrderDateKey)` o `MAX(d.date)` asociado a ventas).
 - Regla de fecha para ventas: Salvo que el usuario pida explícitamente fecha de vencimiento o envío, usá `OrderDateKey` -> `date.DateKey`.
 
-## Reglas Dimensionales (Cubo OLAP)
+## Jerarquía de Empleados (Recursividad — `Employee.SupervisorKey`)
+- `Employee.SupervisorKey` apunta a `Employee.EmployeeKey` y forma un árbol multinivel.
+- Cuando el pedido mencione un empleado/supervisor y sus subordinados, equipo o jerarquía, usá siempre `WITH RECURSIVE` partiendo del jefe (`manager_key = EmployeeKey, subordinate_key = EmployeeKey` si se incluye a sí mismo, o `sub.SupervisorKey = eh.subordinate_key` si se pide solo el equipo) para recorrer todos los niveles de reporte, nunca un `JOIN` simple de un solo nivel.
+- Nunca unas `sales` y `territories` en el mismo paso o `GROUP BY` antes de sumar montos, porque `SalesAmount` se multiplica por la cantidad de territorios del empleado.
+- Diferenciá métricas aditivas de conteos únicos en agregaciones multinivel:
+  - Métricas aditivas: si una métrica se suma (`SUM`), podés pre-agregarla en su grano natural (por ejemplo, `emp_sales` por `EmployeeKey` desde `sales`) y luego sumar los subtotales por `manager_key` sobre la jerarquía (`SUM(COALESCE(...))`), siempre que los joins posteriores no multipliquen filas.
+  - Conteos únicos (`COUNT(DISTINCT ...)`): nunca pre-agregues un `COUNT(DISTINCT col)` en un nivel inferior para luego hacer `SUM(...)` ni `SUM(DISTINCT ...)` en un nivel superior (eso colapsa o duplica valores según el grano y las repeticiones entre ramas). En su lugar, expandí primero la relación o jerarquía al grano necesario y aplicá `COUNT(DISTINCT col)` directamente en el nivel de agrupación final (por ejemplo, cruzar `emp_hierarchy` con `territories` y hacer `COUNT(DISTINCT CityKey)` agrupando por `manager_key`).
 
-- Cubo atómico (granularidad mínima): Sales(OrderDateKey, ProductKey, CustomerKey). Grano físico: línea de detalle (OrderNo, OrderLineNo).
-- Tiempo (Role-Playing): Sales.[OrderDateKey|DueDateKey|ShippedDateKey] -> Date.DateKey (Date -> WeekNbYear -> MonthNumber -> Quarter -> Semester -> Year). Usar alias distintos por rol.
-- Producto (Snowflake): Sales.ProductKey -> Product.ProductKey -> Category.CategoryKey.
-- Geografía Cliente (Snowflake): Sales.CustomerKey -> Customer.CustomerKey -> City -> State -> Country -> Continent.
-- Geografía Proveedor (Snowflake): Sales.SupplierKey -> Supplier.SupplierKey -> City -> State -> Country -> Continent.
-- Territorio Empleado (Puente): Sales.EmployeeKey -> Employee.EmployeeKey -> Territories -> City -> State -> Country -> Continent (no usar campos de texto de Employee para cruces geográficos).
-- Ausente en esquema (prohibido consultar): stock/inventario (UnitsInStock, UnitsOnOrder, ReorderLevel) y costos/márgenes (Cost, CMV, Profit).
+## Reglas Dimensionales (Cubo OLAP)
+- Cubo atómico (granularidad mínima): `Sales(OrderDateKey, ProductKey, CustomerKey)`. Grano físico: línea de detalle `(OrderNo, OrderLineNo)`.
+- Tiempo (Role-Playing): `Sales.[OrderDateKey|DueDateKey|ShippedDateKey]` -> `Date.DateKey` (`Date` -> `WeekNbYear` -> `MonthNumber` -> `Quarter` -> `Semester` -> `Year`). Usar alias distintos por rol.
+- Producto (Snowflake): `Sales.ProductKey` -> `Product.ProductKey` -> `Category.CategoryKey`.
+- Geografía Cliente (Snowflake): `Sales.CustomerKey` -> `Customer.CustomerKey` -> `City` -> `State` -> `Country` -> `Continent`.
+- Geografía Proveedor (Snowflake): `Sales.SupplierKey` -> `Supplier.SupplierKey` -> `City` -> `State` -> `Country` -> `Continent`.
+- Territorio Empleado (Puente): `Sales.EmployeeKey` -> `Employee.EmployeeKey` -> `Territories` -> `City` -> `State` -> `Country` -> `Continent` (no usar campos de texto de `Employee` para cruces geográficos).
+- Ausente en esquema (prohibido consultar): stock/inventario (`UnitsInStock`, `UnitsOnOrder`, `ReorderLevel`) y costos/márgenes (`Cost`, `CMV`, `Profit`).
+- Flete (`Freight`): está repetido por cada línea (`OrderLineNo`) del mismo pedido (`OrderNo`); deduplicá por orden (`DISTINCT OrderNo, Freight`) antes de sumar fletes por período, transportista o ciudad.
+- Descuentos: `Discount` es una proporción sobre el monto bruto de cada línea (`0` a `1`), no un importe monetario. El monto total de descuento aplicado se calcula como `SUM(s.unitprice::numeric * s.quantity * s.discount::numeric)` (nunca `SUM(s.discount)` ni `SUM(s.discount * s.quantity)`).
+
 
 ## Schema de la base de datos Northwind
 
@@ -85,8 +94,8 @@ CREATE TABLE employee(
 );
 
 CREATE TABLE territories(
- EmployeeKey int NOT NULL, -- Relación con Empleado
- CityKey int NOT NULL, -- Relación con Ciudad
+ EmployeeKey int NOT NULL, -- Relación N:N con Empleado (un empleado puede cubrir varias ciudades)
+ CityKey int NOT NULL, -- -- Relación N:N con Ciudad (una ciudad puede ser cubierta por varios empleados)
  CONSTRAINT PK_Territories_EmployeeKey_CityKey PRIMARY KEY (EmployeeKey, CityKey)
 );
 

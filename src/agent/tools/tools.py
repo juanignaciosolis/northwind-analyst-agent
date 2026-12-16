@@ -5,6 +5,7 @@ from datetime import datetime
 from pathlib import Path
 from time import perf_counter, sleep
 from typing import Any, Callable, Literal
+import ast
 import base64
 import html
 import inspect
@@ -17,7 +18,7 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 from psycopg_pool import ConnectionPool
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 from typing_extensions import Self
 
 from src.agent.artifacts.conversation_history import Conversation
@@ -731,12 +732,16 @@ class ToolRegistry:
                 else dict(call.arguments)
             )
         except ValidationError as exc:
+            details = json.loads(exc.json(include_url=False))
             return ToolResult(
                 ok=False,
-                content="Argumentos inválidos",
+                content=(
+                    f"Argumentos inválidos para {tool.name}: "
+                    f"{json.dumps(details, ensure_ascii=False)}"
+                ),
                 metadata={
                     "error_type": "validation_error",
-                    "details": exc.errors(include_url=False),
+                    "details": details,
                 },
             )
 
@@ -835,7 +840,7 @@ class ToolRegistry:
                         metadata={
                             "error_type": "output_validation_error",
                             "tool": tool.name,
-                            "details": exc.errors(include_url=False),
+                            "details": json.loads(exc.json(include_url=False)),
                         },
                     )
 
@@ -1162,11 +1167,11 @@ class GenerateHtmlReportSchema(BaseModel):
     blocks: list[ReportBlock] = Field(
         min_length=1,
         description=(
-            "Lista ordenada de bloques. Ejemplo de estructura: "
-            "[{'type': 'parrafo', 'heading': 'Resumen', 'content': 'Las ventas crecieron 12%...'}, "
-            "{'type': 'grafico', 'heading': 'Tendencia', 'content': 'chart_1234abcd', 'description': 'El gráfico muestra...'}, "
-            "{'type': 'tabla', 'heading': 'Detalle', 'content': 'ds_1234abcd', 'description': 'La tabla detalla...'}, "
-            "{'type': 'conclusion', 'heading': 'Conclusión', 'content': 'Se recomienda priorizar...'}]"
+            "Lista JSON ordenada de objetos bloque (no pasar como string). Ejemplo: "
+            '[{"type": "parrafo", "heading": "Resumen", "content": "Las ventas crecieron 12%..."}, '
+            '{"type": "grafico", "heading": "Tendencia", "content": "chart_1234abcd", "description": "El gráfico muestra..."}, '
+            '{"type": "tabla", "heading": "Detalle", "content": "ds_1234abcd", "description": "La tabla detalla..."}, '
+            '{"type": "conclusion", "heading": "Conclusión", "content": "Se recomienda priorizar..."}]'
         ),
     )
     file_name: str | None = Field(
@@ -1179,6 +1184,22 @@ class GenerateHtmlReportSchema(BaseModel):
         le=30,
         description="Cantidad máxima de filas a renderizar en bloques de tipo 'tabla'.",
     )
+
+    @field_validator("blocks", mode="before")
+    @classmethod
+    def _coerce_blocks(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            raw = value.strip()
+            try:
+                return json.loads(raw)
+            except json.JSONDecodeError:
+                try:
+                    return ast.literal_eval(raw)
+                except (ValueError, SyntaxError) as exc:
+                    raise ValueError(
+                        "El parámetro 'blocks' debe ser una lista JSON válida de bloques."
+                    ) from exc
+        return value
 
 
 class LoadSkillSchema(BaseModel):
