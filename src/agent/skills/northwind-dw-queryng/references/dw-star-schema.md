@@ -1,153 +1,34 @@
-# Esquema Snowflake Northwind DW (PostgreSQL)
+# Esquema Northwind DW (PostgreSQL)
 
-## Ventanas de Tiempo y Fechas Relativas
-- Cuando el usuario mencione períodos relativos, actuales, extremos o ventanas móviles como "último período", "último mes", "último año", "últimos 2 años", "primer período", "primer mes", "primer año", "corriente", "actual" o "rango total", no uses `CURRENT_DATE` ni fechas fijas; calculá el extremo correspondiente con `MIN` o `MAX` sobre las fechas que tienen ventas registradas en `sales` (por ejemplo, `MIN(OrderDateKey)` / `MAX(OrderDateKey)` o `MAX(d.date)` asociado a ventas).
-- Regla de fecha para ventas: Salvo que el usuario pida explícitamente fecha de vencimiento o envío, usá `OrderDateKey` -> `date.DateKey`.
+## Jerarquías y Joins (seguir la cadena exacta, no saltear tablas)
+- **Producto:** `sales.ProductKey -> product.ProductKey` y `product.CategoryKey -> category.CategoryKey` *(nunca unir `sales` directo con `category`)*.
+- **Tiempo (Role-Playing):** `sales.[OrderDateKey|DueDateKey|ShippedDateKey] -> date.DateKey` *(default `OrderDateKey`; usar alias distintos por rol)*.
+- **Geografía Cliente:** `sales.CustomerKey -> customer.CustomerKey -> city.CityKey -> state.StateKey -> country.CountryKey -> continent.ContinentKey`.
+- **Geografía Proveedor:** `sales.SupplierKey -> supplier.SupplierKey -> city.CityKey -> state.StateKey -> country.CountryKey -> continent.ContinentKey`.
+- **Territorio Empleado (N:N):** `sales.EmployeeKey -> employee.EmployeeKey -> territories(EmployeeKey, CityKey) -> city.CityKey -> state.StateKey -> country.CountryKey -> continent.ContinentKey` *(no usar columnas de texto de `employee`)*.
+- **Transportista:** `sales.ShipperKey -> shipper.ShipperKey`.
+- **Jerarquía Empleados:** `employee.SupervisorKey -> employee.EmployeeKey` *(siempre `WITH RECURSIVE`, nunca `JOIN` de 1 nivel)*.
 
-## Jerarquía de Empleados (Recursividad — `Employee.SupervisorKey`)
-- `Employee.SupervisorKey` apunta a `Employee.EmployeeKey` y forma un árbol multinivel.
-- Cuando el pedido mencione un empleado/supervisor y sus subordinados, equipo o jerarquía, usá siempre `WITH RECURSIVE` partiendo del jefe (`manager_key = EmployeeKey, subordinate_key = EmployeeKey` si se incluye a sí mismo, o `sub.SupervisorKey = eh.subordinate_key` si se pide solo el equipo) para recorrer todos los niveles de reporte, nunca un `JOIN` simple de un solo nivel.
-- Nunca unas `sales` y `territories` en el mismo paso o `GROUP BY` antes de sumar montos, porque `SalesAmount` se multiplica por la cantidad de territorios del empleado.
-- Diferenciá métricas aditivas de conteos únicos en agregaciones multinivel:
-  - Métricas aditivas: si una métrica se suma (`SUM`), podés pre-agregarla en su grano natural (por ejemplo, `emp_sales` por `EmployeeKey` desde `sales`) y luego sumar los subtotales por `manager_key` sobre la jerarquía (`SUM(COALESCE(...))`), siempre que los joins posteriores no multipliquen filas.
-  - Conteos únicos (`COUNT(DISTINCT ...)`): nunca pre-agregues un `COUNT(DISTINCT col)` en un nivel inferior para luego hacer `SUM(...)` ni `SUM(DISTINCT ...)` en un nivel superior (eso colapsa o duplica valores según el grano y las repeticiones entre ramas). En su lugar, expandí primero la relación o jerarquía al grano necesario y aplicá `COUNT(DISTINCT col)` directamente en el nivel de agrupación final (por ejemplo, cruzar `emp_hierarchy` con `territories` y hacer `COUNT(DISTINCT CityKey)` agrupando por `manager_key`).
+## Reglas Críticas
+- **Grano:** `sales` está a nivel línea `(OrderNo, OrderLineNo)`.
+- **Fechas relativas** ("último mes/año", "últimos 2 años", "actual", "rango total"): nunca uses `CURRENT_DATE`, fechas fijas, `MAX(Date) FROM date` solo ni `MAX(d.Year), MAX(d.MonthNumber)` por separado; calculá siempre `MIN(d.Date)` / `MAX(d.Date)` (con alias explícito) sobre `sales s JOIN date d ON s.OrderDateKey = d.DateKey` (o `ORDER BY d.Year DESC, d.MonthNumber DESC LIMIT 1` para el último mes).
+- **Flete (`Freight`) y métricas por orden:** `Freight` se repite por línea. Incluí las dimensiones de la orden (ej. `d.Year`, `d.Quarter`, `sh.CompanyName`, `cu.CustomerKey`) **dentro** de la CTE agrupada por `OrderNo` (`SELECT s.OrderNo, d.Year, d.Quarter, SUM(s.SalesAmount) AS venta_orden, MAX(s.Freight) AS flete_orden FROM sales s JOIN date d ON s.OrderDateKey = d.DateKey GROUP BY s.OrderNo, d.Year, d.Quarter`) y luego sumá desde esa CTE. **NUNCA vuelvas a unir una CTE agrupada por `OrderNo` con `sales`**.
+- **Jerarquía de empleados (`Sales` + `Territories`):** nunca unas `sales` y `territories` en la misma consulta antes de agregar. Cuando pidan métricas de un empleado y sus subordinados, usá `WITH RECURSIVE jerarquia(root_id, emp_id)` y agregá **tanto ventas como territorios** sobre `jerarquia.emp_id` (en CTEs separadas agrupadas por `root_id`: `SUM(v.ventas)` para ventas y `COUNT(DISTINCT t.CityKey)` o `SUM(t.cant)` según se pida, nunca uniendo `territories` solo a `e.EmployeeKey`).
+- **Descuentos:** `Discount` es proporción `0..1`. Monto descontado = `SUM(s.UnitPrice::numeric * s.Quantity * s.Discount::numeric)`.
+- **Ausente en esquema (rechazar):** stock/inventario (`UnitsInStock`, `UnitsOnOrder`, `ReorderLevel`) y costos/márgenes (`Cost`, `CMV`, `Profit`).
+- **Incluir ceros:** si preguntan "quiénes son X y cuántas Y hicieron", usá `LEFT JOIN` para no descartar entidades con 0.
 
-## Reglas Dimensionales (Cubo OLAP)
-- Cubo atómico (granularidad mínima): `Sales(OrderDateKey, ProductKey, CustomerKey)`. Grano físico: línea de detalle `(OrderNo, OrderLineNo)`.
-- Tiempo (Role-Playing): `Sales.[OrderDateKey|DueDateKey|ShippedDateKey]` -> `Date.DateKey` (`Date` -> `WeekNbYear` -> `MonthNumber` -> `Quarter` -> `Semester` -> `Year`). Usar alias distintos por rol.
-- Producto (Snowflake): `Sales.ProductKey` -> `Product.ProductKey` -> `Category.CategoryKey`.
-- Geografía Cliente (Snowflake): `Sales.CustomerKey` -> `Customer.CustomerKey` -> `City` -> `State` -> `Country` -> `Continent`.
-- Geografía Proveedor (Snowflake): `Sales.SupplierKey` -> `Supplier.SupplierKey` -> `City` -> `State` -> `Country` -> `Continent`.
-- Territorio Empleado (Puente): `Sales.EmployeeKey` -> `Employee.EmployeeKey` -> `Territories` -> `City` -> `State` -> `Country` -> `Continent` (no usar campos de texto de `Employee` para cruces geográficos).
-- Ausente en esquema (prohibido consultar): stock/inventario (`UnitsInStock`, `UnitsOnOrder`, `ReorderLevel`) y costos/márgenes (`Cost`, `CMV`, `Profit`).
-- Flete (`Freight`): está repetido por cada línea (`OrderLineNo`) del mismo pedido (`OrderNo`); deduplicá por orden (`DISTINCT OrderNo, Freight`) antes de sumar fletes por período, transportista o ciudad.
-- Descuentos: `Discount` es una proporción sobre el monto bruto de cada línea (`0` a `1`), no un importe monetario. El monto total de descuento aplicado se calcula como `SUM(s.unitprice::numeric * s.quantity * s.discount::numeric)` (nunca `SUM(s.discount)` ni `SUM(s.discount * s.quantity)`).
-
-## Schema de la base de datos Northwind
-
-```sql
-CREATE TABLE continent(
- ContinentKey int GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
- ContinentName varchar(20) NOT NULL -- Nombre del continente
-);
-
-CREATE TABLE country(
- CountryKey int GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
- CountryName varchar(40) NOT NULL, -- Nombre del país
- CountryCode varchar(3) NOT NULL, -- Código de país
- CountryCapital varchar(40) NOT NULL, -- Capital
- Population int NULL, -- Población
- Subdivision text NULL, -- Subdivisión política
- ContinentKey int NOT NULL -- Relación con Continente
-);
-
-CREATE TABLE state(
- StateKey int GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
- StateName varchar(40) NOT NULL, -- Nombre del estado/provincia
- EnglishStateName varchar(40) NULL, -- Nombre en inglés
- StateType varchar(40) NOT NULL, -- Tipo de estado
- StateCode varchar(3) NULL, -- Código de estado
- StateCapital varchar(40) NULL, -- Capital del estado
- RegionName varchar(40) NULL, -- Región interna
- RegionCode varchar(3) NULL, -- Código de región
- CountryKey int NOT NULL -- Relación con País
-);
-
-CREATE TABLE city(
- CityKey int GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
- CityName varchar(40) NOT NULL, -- Nombre de la ciudad
- StateKey int NOT NULL -- Relación con Estado
-);
-
-CREATE TABLE supplier(
- SupplierKey int PRIMARY KEY, -- Clave del proveedor
- CompanyName varchar(40) NOT NULL, -- Nombre de la empresa proveedora
- Address varchar(60) NULL, -- Dirección
- PostalCode varchar(10) NULL, -- Código postal
- CityKey int NULL -- Relación con Ciudad
-);
-
-CREATE TABLE customer(
- CustomerKey int GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, -- Clave del cliente
- CustomerID char(5) NOT NULL, -- ID transaccional del cliente
- CompanyName varchar(40) NOT NULL, -- Nombre de la empresa cliente
- Address varchar(60) NULL, -- Dirección
- PostalCode varchar(10) NULL, -- Código postal
- CityKey int NULL -- Relación con Ciudad
-);
-
-CREATE TABLE employee(
- EmployeeKey int PRIMARY KEY, -- Clave del empleado
- FirstName varchar(10) NOT NULL, -- Nombre
- LastName varchar(20) NOT NULL, -- Apellido
- Title varchar(30) NULL, -- Cargo
- TitleOfCourtesy varchar(25) NULL, -- Título de cortesía
- BirthDate date NULL, -- Fecha de nacimiento
- HireDate date NULL, -- Fecha de contratación
- Address varchar(60) NULL, -- Dirección residencial
- City varchar(15) NULL, -- Ciudad (texto)
- Region varchar(15) NULL, -- Región (texto)
- PostalCode varchar(10) NULL, -- Código postal
- Country varchar(15) NULL, -- País (texto)
- SupervisorKey int NULL -- Clave del jefe directo
-);
-
-CREATE TABLE territories(
- EmployeeKey int NOT NULL, -- Relación N:N con Empleado (un empleado puede cubrir varias ciudades)
- CityKey int NOT NULL, -- -- Relación N:N con Ciudad (una ciudad puede ser cubierta por varios empleados)
- CONSTRAINT PK_Territories_EmployeeKey_CityKey PRIMARY KEY (EmployeeKey, CityKey)
-);
-
-CREATE TABLE category(
- CategoryKey int PRIMARY KEY, -- Clave de la categoría
- CategoryName varchar(15) NOT NULL, -- Nombre de la categoría
- Description text NULL -- Descripción de categoría
-);
-
-CREATE TABLE product(
- ProductKey int PRIMARY KEY, -- Clave del producto
- ProductName varchar(40) NOT NULL, -- Nombre del producto
- QuantityPerUnit varchar(20) NULL, -- Cantidad por unidad
- UnitPrice real NULL, -- Precio unitario base
- Discontinued bit NOT NULL, -- Descontinuado ('0'=No, '1'=Sí)
- CategoryKey int NULL -- Relación con Categoría
-);
-
-CREATE TABLE shipper(
- ShipperKey int PRIMARY KEY, -- Clave del transportista
- CompanyName varchar(40) NOT NULL -- Nombre de la empresa de transporte
-);
-
-CREATE TABLE date(
- DateKey int GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, -- Clave de fecha (AAAAMMDD)
- Date date NULL, -- Fecha formato date
- DayNbWeek smallint NULL, -- Número de día de la semana (1-7)
- DayNameWeek varchar(10) NULL, -- Nombre del día
- DayNbMonth smallint NULL, -- Día del mes (1-31)
- DayNbYear smallint NULL, -- Día del año (1-366)
- WeekNbYear smallint NULL, -- Semana del año (1-53)
- MonthNumber smallint NULL, -- Número de mes (1-12)
- MonthName varchar(10) NULL, -- Nombre del mes
- Quarter smallint NULL, -- Trimestre (1-4)
- Semester smallint NULL, -- Semestre (1-2)
- Year int NULL -- Año
-);
-
-CREATE TABLE sales(
- CustomerKey int NOT NULL, -- Relación con Cliente
- EmployeeKey int NOT NULL, -- Relación con Empleado
- OrderDateKey int NOT NULL, -- Relación con Fecha de Orden
- DueDateKey int NOT NULL, -- Relación con Fecha de Vencimiento
- ShippedDateKey int NOT NULL, -- Relación con Fecha de Envío
- ShipperKey int NOT NULL, -- Relación con Transportista
- ProductKey int NOT NULL, -- Relación con Producto
- SupplierKey int NULL, -- Relación con Proveedor
- OrderNo int NOT NULL, -- Número de Pedido
- OrderLineNo int NOT NULL, -- Línea de Detalle del Pedido
- UnitPrice real NOT NULL, -- Precio unitario vendido
- Quantity smallint NOT NULL, -- Cantidad vendida
- Discount real NOT NULL, -- Descuento aplicado
- SalesAmount real NOT NULL, -- Monto total de la venta (Métrica)
- Freight real NOT NULL -- Costo de flete
-);
-```
+## Tablas
+- `continent(ContinentKey PK, ContinentName)`
+- `country(CountryKey PK, CountryName, CountryCode, CountryCapital, Population, Subdivision, ContinentKey FK)`
+- `state(StateKey PK, StateName, EnglishStateName, StateType, StateCode, StateCapital, RegionName, RegionCode, CountryKey FK)`
+- `city(CityKey PK, CityName, StateKey FK)`
+- `supplier(SupplierKey PK, CompanyName, Address, PostalCode, CityKey FK)`
+- `customer(CustomerKey PK, CustomerID, CompanyName, Address, PostalCode, CityKey FK)`
+- `employee(EmployeeKey PK, FirstName, LastName, Title, TitleOfCourtesy, BirthDate, HireDate, Address, City, Region, PostalCode, Country, SupervisorKey FK)`
+- `territories(EmployeeKey PK/FK, CityKey PK/FK)`
+- `category(CategoryKey PK, CategoryName, Description)`
+- `product(ProductKey PK, ProductName, QuantityPerUnit, UnitPrice, Discontinued bit ['0'=No,'1'=Sí], CategoryKey FK)`
+- `shipper(ShipperKey PK, CompanyName)`
+- `date(DateKey PK, Date, DayNbWeek, DayNameWeek, DayNbMonth, DayNbYear, WeekNbYear, MonthNumber, MonthName, Quarter, Semester, Year)`
+- `sales(CustomerKey FK, EmployeeKey FK, OrderDateKey FK, DueDateKey FK, ShippedDateKey FK, ShipperKey FK, ProductKey FK, SupplierKey FK, OrderNo, OrderLineNo, UnitPrice, Quantity, Discount, SalesAmount, Freight)`

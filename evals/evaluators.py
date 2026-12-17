@@ -223,7 +223,7 @@ def _match_equal_length_dfs(
     unmatched_exp: list[int] = []
     matched_pairs: list[tuple[pd.Series, pd.Series, float | None]] = []
 
-    # 1) Match directo 1 a 1
+    # 1) Match directo 1 a 1 (primero ignorando orden de filas para identificar qué columna falta realmente)
     for i in range(df_exp.shape[1]):
         exp_col = df_exp.iloc[:, i]
         found_j: int | None = None
@@ -232,7 +232,7 @@ def _match_equal_length_dfs(
             if j in used_got:
                 continue
             ok, factor = _series_match_factor(
-                exp_col, gcol, atol=atol, rtol=rtol, order_sensitive=order_sensitive
+                exp_col, gcol, atol=atol, rtol=rtol, order_sensitive=False
             )
             if ok:
                 found_j = j
@@ -254,7 +254,7 @@ def _match_equal_length_dfs(
         for j1, j2 in combinations(range(len(got_cols)), 2):
             combo = _combine_series(got_cols[j1], got_cols[j2])
             ok, factor = _series_match_factor(
-                exp_col, combo, atol=atol, rtol=rtol, order_sensitive=order_sensitive
+                exp_col, combo, atol=atol, rtol=rtol, order_sensitive=False
             )
             if ok:
                 matched_pair = (j1, j2)
@@ -279,7 +279,7 @@ def _match_equal_length_dfs(
             if j in used_got:
                 continue
             ok, factor = _series_match_factor(
-                exp_combo, gcol, atol=atol, rtol=rtol, order_sensitive=order_sensitive
+                exp_combo, gcol, atol=atol, rtol=rtol, order_sensitive=False
             )
             if ok:
                 found_j = j
@@ -290,12 +290,21 @@ def _match_equal_length_dfs(
             resolved_exp.update((i1, i2))
             matched_pairs.append((exp_combo, got_cols[found_j], found_factor))
 
+    # Reportar únicamente las columnas del golden que realmente no tuvieron match
     remaining = [df_exp.columns[i] for i in still_unmatched if i not in resolved_exp]
     if remaining:
         return False, f"Columnas requeridas sin coincidencia: {remaining}"
 
-    if not order_sensitive and not _verify_row_alignment(matched_pairs, atol=atol, rtol=rtol):
-        return False, "Las columnas coinciden por separado pero los valores no corresponden a las mismas filas."
+    # 4) Todas las columnas matchearon en valores: validar correspondencia/orden por fila
+    if order_sensitive:
+        for exp_s, got_s, _ in matched_pairs:
+            ok_ord, _ = _series_match_factor(
+                exp_s, got_s, atol=atol, rtol=rtol, order_sensitive=True
+            )
+            if not ok_ord:
+                return False, "Todas las columnas coinciden en valores, pero el orden de las filas no coincide con el esperado."
+    elif not _verify_row_alignment(matched_pairs, atol=atol, rtol=rtol):
+        return False, "Las columnas coinciden por separado pero los valores no alinean por fila."
 
     return True, None
 

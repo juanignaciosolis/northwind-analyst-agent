@@ -326,7 +326,7 @@ def _build_execution_trace(
                 )
 
     stop_reason = str(agent_out.get("stop_reason") or "")
-    error_val = None if stop_reason in {"final_answer", "waiting_for_approval"} else stop_reason
+    error_val = None if stop_reason == "final_answer" else stop_reason
 
     return AgentExecutionTrace(
         case_id=case.case_id,
@@ -496,7 +496,6 @@ def _print_case_detail(
     status_label = "PASS" if passed else "FAIL"
     elapsed_s = result.active_latency_ms / 1000.0
 
-    # Encabezado limpio por caso
     header = Text()
     header.append(f"[{idx}/{total}] ", style="dim")
     header.append(case.case_id, style="bold white")
@@ -509,10 +508,8 @@ def _print_case_detail(
     console.print()
     console.print(Rule(header, align="left", style="dim"))
 
-    # Prompt
     console.print(f"  [dim]Prompt   [/dim] {case.question}")
 
-    # Emparejar decisión y observación por paso para una traza compacta sin ruido
     obs_by_step: dict[int, dict[str, Any]] = {}
     for ev in raw_trace:
         if ev.get("event") == "observation":
@@ -568,7 +565,6 @@ def _print_case_detail(
         for line in step_lines:
             console.print(line)
 
-    # SQL ejecutadas con formato de código e indentación
     sqls = result.details.get("executed_sqls") or []
     for i, sql in enumerate(sqls, start=1):
         label = f"SQL #{i}" if len(sqls) > 1 else "SQL"
@@ -582,7 +578,6 @@ def _print_case_detail(
         )
         console.print(Padding(syntax, (0, 2, 0, 4)))
 
-    # Respuesta final
     answer_clean = " ".join((agent_out.get("answer") or "").split())
     if not answer_clean:
         console.print("  [dim]Respuesta[/dim] [yellow](vacía)[/yellow]")
@@ -591,7 +586,6 @@ def _print_case_detail(
             answer_clean = answer_clean[:217] + "..."
         console.print(f"  [dim]Respuesta[/dim] {answer_clean}")
 
-    # Fallas (solo si hubo)
     if result.reasons:
         console.print("  [bold red]Fallas[/bold red]")
         for reason in result.reasons:
@@ -665,11 +659,7 @@ async def _execute_single_case(
     )
 
     sim_decision = case.hitl_simulated_decision or "approve"
-    decision_cb = (
-        _simulate_hitl_decision(case.case_id, sim_decision)
-        if case.expected_hitl
-        else (lambda _action, _uid: None)
-    )
+    decision_cb = _simulate_hitl_decision(case.case_id, sim_decision)
 
     t0 = time.perf_counter()
     agent_out = await run_agent(

@@ -51,3 +51,19 @@ src/agent/artifacts/*.md
 # Memoria local legacy
 conversation_history/
 .conversation_history/
+
+# Todo lo generado dentro de artifacts
+artifacts/**
+!artifacts/.gitkeep
+
+# Respaldo por si hay JSON en otras rutas
+**/evals/**/*.json
+**/checkpoints/**/*.json
+**/memory/**/*.json
+**/audit/**/*.json
+**/auditoria/**/*.json
+**/reports/**/*.json
+**/reportes/**/*.json
+**/charts/**/*.json
+**/visualizations/**/*.json
+**/data/**/*.json
