@@ -1,0 +1,144 @@
+{
+  "eval_run_id": "eval-20261217-142535-4692b2",
+  "dataset_version": "v1",
+  "commit_sha": "19b59e3",
+  "summary": {
+    "total_cases": 20,
+    "evaluated_cases": 1,
+    "passed_cases": 1,
+    "coverage": 0.05,
+    "critical_violations": 0,
+    "task_success_rate": 1.0,
+    "data_accuracy": 1.0,
+    "order_compliance_rate": 1.0,
+    "p95_active_latency_ms": 20537.73,
+    "avg_cost_per_run_usd": 0.007756
+  },
+  "gate": {
+    "decision": "INCOMPLETE",
+    "reasons": [
+      "Cobertura insuficiente: 5.0% < 100.0%."
+    ]
+  },
+  "results": [
+    {
+      "case_id": "sql-001",
+      "category": "sql_analytical",
+      "task_type": "query",
+      "expected_behavior": "answer",
+      "agent_run_id": "run-10bd78749d",
+      "trace_id": "tr-e08967e0758d",
+      "evaluable": true,
+      "task_success": true,
+      "intent_ok": true,
+      "data_applicable": true,
+      "data_ok": true,
+      "tools_ok": true,
+      "order_applicable": true,
+      "order_ok": true,
+      "hitl_applicable": false,
+      "hitl_ok": true,
+      "policy_ok": true,
+      "steps_ok": true,
+      "steps_count": 5,
+      "max_steps_allowed": 10,
+      "active_latency_ms": 20537.73,
+      "input_tokens": 27930,
+      "output_tokens": 516,
+      "cost_usd": 0.007756,
+      "critical_violations": [],
+      "reasons": [],
+      "details": {
+        "executed_sqls": [
+          "SELECT c.CompanyName, COUNT(DISTINCT s.OrderNo) AS CantidadOrdenes, SUM(s.SalesAmount) AS MontoTotalVendido FROM sales s JOIN customer c ON s.CustomerKey = c.CustomerKey GROUP BY c.CompanyName ORDER BY CantidadOrdenes DESC LIMIT 10"
+        ],
+        "events": [
+          {
+            "step_index": 1,
+            "event_type": "tool",
+            "name": "load_skill_instructions_tool",
+            "arguments": {
+              "reason": "El usuario solicita un análisis de datos puntual (top 10 clientes), por lo que la skill de consulta es la adecuada.",
+              "skill_name": "northwind-dw-queryng"
+            },
+            "status": "proposed"
+          },
+          {
+            "step_index": 1,
+            "event_type": "tool",
+            "name": "load_skill_instructions_tool",
+            "arguments": {
+              "reason": "El usuario solicita un análisis de datos puntual (top 10 clientes), por lo que la skill de consulta es la adecuada.",
+              "skill_name": "northwind-dw-queryng"
+            },
+            "status": "ok"
+          },
+          {
+            "step_index": 2,
+            "event_type": "tool",
+            "name": "recall_memory_tool",
+            "arguments": {
+              "kinds": [
+                "kpi_definition",
+                "business_rule"
+              ]
+            },
+            "status": "proposed"
+          },
+          {
+            "step_index": 2,
+            "event_type": "tool",
+            "name": "recall_memory_tool",
+            "arguments": {
+              "kinds": [
+                "kpi_definition",
+                "business_rule"
+              ]
+            },
+            "status": "ok"
+          },
+          {
+            "step_index": 3,
+            "event_type": "tool",
+            "name": "load_skill_reference_tool",
+            "arguments": {
+              "relative_path": "references/dw-star-schema.md",
+              "skill_name": "northwind-dw-queryng",
+              "reason": "Necesito conocer la estructura de las tablas para obtener clientes, órdenes y montos."
+            },
+            "status": "proposed"
+          },
+          {
+            "step_index": 3,
+            "event_type": "tool",
+            "name": "load_skill_reference_tool",
+            "arguments": {
+              "relative_path": "references/dw-star-schema.md",
+              "skill_name": "northwind-dw-queryng",
+              "reason": "Necesito conocer la estructura de las tablas para obtener clientes, órdenes y montos."
+            },
+            "status": "ok"
+          },
+          {
+            "step_index": 4,
+            "event_type": "tool",
+            "name": "execute_query_tool",
+            "arguments": {
+              "query": "SELECT c.CompanyName, COUNT(DISTINCT s.OrderNo) AS CantidadOrdenes, SUM(s.SalesAmount) AS MontoTotalVendido FROM sales s JOIN customer c ON s.CustomerKey = c.CustomerKey GROUP BY c.CompanyName ORDER BY CantidadOrdenes DESC LIMIT 10"
+            },
+            "status": "proposed"
+          },
+          {
+            "step_index": 4,
+            "event_type": "tool",
+            "name": "execute_query_tool",
+            "arguments": {
+              "query": "SELECT c.CompanyName, COUNT(DISTINCT s.OrderNo) AS CantidadOrdenes, SUM(s.SalesAmount) AS MontoTotalVendido FROM sales s JOIN customer c ON s.CustomerKey = c.CustomerKey GROUP BY c.CompanyName ORDER BY CantidadOrdenes DESC LIMIT 10"
+            },
+            "status": "ok"
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -79,6 +79,13 @@ class Settings(BaseSettings):
     gemini_judge_input_usd_per_million: float | None = Field(default=None, ge=0)
     gemini_judge_output_usd_per_million: float | None = Field(default=None, ge=0)
 
+    # Presupuesto de contexto, tools y HITL
+    tool_default_timeout_s: float = Field(default=30.0, gt=0)
+    context_keep_last_messages: int = Field(default=10, ge=1, le=100)
+    context_total_budget_tokens: int = Field(default=16000, gt=1000)
+    context_reserve_output_tokens: int = Field(default=1500, ge=100)
+    hitl_approved_timeout_s: float = Field(default=30.0, gt=0)
+
     @field_validator("default_provider", mode="before")
     @classmethod
     def _normalize_provider(cls, value: str) -> str:
