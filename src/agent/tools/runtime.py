@@ -386,6 +386,7 @@ class ToolRegistry:
         return [tool for tool in self.tools.values() if tool.kind in allowed]
 
     def function_declarations(
+        self,
         allowed_kinds: set[str] | None = None,
         *,
         context: ExecutionContext | None = None,
