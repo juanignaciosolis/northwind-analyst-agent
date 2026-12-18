@@ -12,9 +12,11 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 AppEnv = Literal["development", "testing", "production"]
 ProviderName = Literal["GEMINI", "OPENAI", "FAKE"]
 
+_DEFAULT_DEV_JWT_SECRET = "dev-insecure-jwt-secret-change-in-production"
+
 
 class Settings(BaseSettings):
-    """Configuración centralizada y validada de la aplicación (C3)."""
+    """Configuración centralizada y validada de la aplicación (C3/C14)."""
 
     model_config = SettingsConfigDict(
         extra="ignore",
@@ -31,7 +33,7 @@ class Settings(BaseSettings):
     gemini_default_model: str = "gemini-3.1-flash-lite"
     openai_default_model: str = "gpt-4o-mini"
 
-    # PostgreSQL (administrativo para memoria, observabilidad, auditoría y evals)
+    # PostgreSQL (administrativo para memoria, observabilidad, auditoría, evals y app)
     db_host: str = "localhost"
     db_port: int = 5432
     db_name: str = "Northwind"
@@ -42,9 +44,9 @@ class Settings(BaseSettings):
     db_ro_user: str = "northwind_readonly"
     db_ro_password: SecretStr | None = None
 
-    # Pool de conexiones
+    # Pool de conexiones (dimensionado para múltiples usuarios concurrentes)
     db_pool_min_connections: int = 2
-    db_pool_max_connections: int = 10
+    db_pool_max_connections: int = 20
     db_pool_timeout_seconds: int = 30
 
     # Artefactos y reportes
@@ -86,6 +88,28 @@ class Settings(BaseSettings):
     context_reserve_output_tokens: int = Field(default=1500, ge=100)
     hitl_approved_timeout_s: float = Field(default=30.0, gt=0)
 
+    # API HTTP, Autenticación y Cola de Concurrencia (C14)
+    api_host: str = "0.0.0.0"
+    api_port: int = Field(default=8000, ge=1, le=65535)
+    api_base_url: str = "http://localhost:8000"
+    api_cors_origins: str = "*"
+    api_max_concurrent_runs: int = Field(default=6, ge=1, le=64)
+    api_run_event_ttl_seconds: int = Field(default=1800, ge=60)
+    jwt_secret_key: SecretStr = Field(default=SecretStr(_DEFAULT_DEV_JWT_SECRET))
+    jwt_algorithm: str = "HS256"
+    jwt_expiration_minutes: int = Field(default=720, ge=5)
+
+    # Límites de Working Memory en RAM para uso multiusuario
+    working_memory_max_datasets_per_session: int = Field(default=20, ge=1, le=200)
+    working_memory_max_sessions: int = Field(default=100, ge=1, le=5000)
+    working_memory_ttl_seconds: int = Field(default=3600, ge=60)
+
+    # Credenciales iniciales (seed idempotente en arranque de API)
+    seed_admin_username: str = "admin"
+    seed_admin_password: SecretStr = Field(default=SecretStr("admin123"))
+    seed_demo_username: str = "analista"
+    seed_demo_password: SecretStr = Field(default=SecretStr("northwind123"))
+
     @field_validator("default_provider", mode="before")
     @classmethod
     def _normalize_provider(cls, value: str) -> str:
@@ -120,6 +144,18 @@ class Settings(BaseSettings):
             raise ValueError("DEFAULT_PROVIDER=OPENAI requiere OPENAI_API_KEY")
         return self
 
+    @model_validator(mode="after")
+    def validate_production_security(self) -> "Settings":
+        """Exige definir JWT_SECRET_KEY propio cuando APP_ENV=production."""
+        if (
+            self.app_env == "production"
+            and self.jwt_secret_key.get_secret_value() == _DEFAULT_DEV_JWT_SECRET
+        ):
+            raise ValueError(
+                "APP_ENV=production requiere configurar una JWT_SECRET_KEY segura."
+            )
+        return self
+
     @classmethod
     def from_env(cls, env_path: str | Path | None = None) -> "Settings":
         """Carga una instancia de Settings desde un archivo .env específico."""
@@ -148,15 +184,39 @@ class Settings(BaseSettings):
         """Devuelve la contraseña del usuario de solo lectura de PostgreSQL."""
         return self.db_ro_password.get_secret_value() if self.db_ro_password else None
 
+    def jwt_secret_value(self) -> str:
+        """Devuelve la clave secreta para firma de tokens JWT."""
+        return self.jwt_secret_key.get_secret_value()
+
+    def seed_admin_password_value(self) -> str:
+        """Devuelve la contraseña inicial del usuario administrador."""
+        return self.seed_admin_password.get_secret_value()
+
+    def seed_demo_password_value(self) -> str:
+        """Devuelve la contraseña inicial del usuario analista demo."""
+        return self.seed_demo_password.get_secret_value()
+
+    def cors_origins_list(self) -> list[str]:
+        """Convierte API_CORS_ORIGINS (separado por comas) en lista de orígenes."""
+        raw = self.api_cors_origins.strip()
+        if not raw or raw == "*":
+            return ["*"]
+        return [origin.strip() for origin in raw.split(",") if origin.strip()]
+
     def safe_dict(self) -> dict:
         """Devuelve la configuración apta para logs sin exponer credenciales."""
-        data = self.model_dump(
-            exclude={"gemini_api_key", "openai_api_key", "db_password", "db_ro_password"}
-        )
-        data["gemini_api_key"] = "***configurada***" if self.gemini_api_key else None
-        data["openai_api_key"] = "***configurada***" if self.openai_api_key else None
-        data["db_password"] = "***configurada***" if self.db_password else None
-        data["db_ro_password"] = "***configurada***" if self.db_ro_password else None
+        secret_fields = {
+            "gemini_api_key",
+            "openai_api_key",
+            "db_password",
+            "db_ro_password",
+            "jwt_secret_key",
+            "seed_admin_password",
+            "seed_demo_password",
+        }
+        data = self.model_dump(exclude=secret_fields)
+        for field_name in secret_fields:
+            data[field_name] = "***configurada***" if getattr(self, field_name) else None
         return data
 
 

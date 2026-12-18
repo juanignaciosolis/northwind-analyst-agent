@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import re
 import time
@@ -40,6 +41,8 @@ from src.utils.helpers import log_agent_event
 
 logger = logging.getLogger(__name__)
 
+RuntimeEventCallback = Callable[[dict[str, Any]], Any]
+
 SQL_LEAK_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"```sql\b", re.IGNORECASE),
     re.compile(r"\bSELECT\b[\s\S]{1,400}?\bFROM\b", re.IGNORECASE),
@@ -66,6 +69,21 @@ def sanitize_for_trace(value: Any) -> Any:
         value,
         capture_content=getattr(settings, "observability_capture_content", True),
     )
+
+
+async def _emit_event(
+    on_event: RuntimeEventCallback | None,
+    payload: dict[str, Any],
+) -> None:
+    """Notifica un evento de progreso en vivo al callback opcional (modo fail-open)."""
+    if on_event is None:
+        return
+    try:
+        maybe_awaitable = on_event(payload)
+        if inspect.isawaitable(maybe_awaitable):
+            await maybe_awaitable
+    except Exception as exc:
+        logger.warning("Error en callback on_event (ignorado fail-open): %s", exc)
 
 
 class AgentDecision(BaseModel):
@@ -136,9 +154,14 @@ async def run_agent(
     reserve_output_tokens: int = 1500,
     human_decision_fn: HumanDecisionCallback = prompt_human_decision,
     hitl_approved_timeout_s: float = 30.0,
+    on_event: RuntimeEventCallback | None = None,
     verbose: bool = True,
 ) -> dict[str, Any]:
-    """Ejecuta el Agent Loop asíncrono (Decide -> Act -> Observe) con HITL, guardrails y trazas."""
+    """Ejecuta el Agent Loop asíncrono (Decide -> Act -> Observe) con HITL, guardrails y trazas.
+
+    El parámetro opcional `on_event` permite desacoplar la emisión de progreso paso a paso
+    (por ejemplo hacia SSE en FastAPI) sin acoplar el dominio agéntico a HTTP.
+    """
     observations: list[ToolResult] = []
     trace: list[dict[str, Any]] = []
     started = time.perf_counter()
@@ -146,7 +169,7 @@ async def run_agent(
 
     resolved_counter = token_counter or client.count_tokens
     conv = context.conversation if context is not None else None
-    store: JsonCheckpointStore = (
+    store: Any = (
         context.checkpoint_store
         if (context is not None and context.checkpoint_store is not None)
         else JsonCheckpointStore(DEFAULT_CHECKPOINT_PATH)
@@ -206,7 +229,18 @@ async def run_agent(
             },
         ) as root_span:
 
-            def _finish(answer: str, stop_reason: str) -> dict[str, Any]:
+            await _emit_event(
+                on_event,
+                {
+                    "type": "run_started",
+                    "run_id": run_id,
+                    "trace_id": active_trace.trace_id,
+                    "session_id": session_id,
+                    "resumed_from_hitl": pending_run is not None,
+                },
+            )
+
+            async def _finish(answer: str, stop_reason: str) -> dict[str, Any]:
                 active_trace.set_outcome(stop_reason=stop_reason)
                 root_span.set_attributes(
                     {
@@ -259,7 +293,7 @@ async def run_agent(
                     source="runtime_rule",
                 )
 
-                return {
+                payload = {
                     "run_id": run_id,
                     "trace_id": active_trace.trace_id,
                     "answer": answer,
@@ -268,6 +302,17 @@ async def run_agent(
                     "observations": observations,
                     "stop_reason": stop_reason,
                 }
+                await _emit_event(
+                    on_event,
+                    {
+                        "type": "run_finished",
+                        "run_id": run_id,
+                        "trace_id": active_trace.trace_id,
+                        "stop_reason": stop_reason,
+                        "answer": answer,
+                    },
+                )
+                return payload
 
             # 1. Resolver acción HITL pendiente antes de continuar (C11)
             if pending_run is not None and context is not None and policy is not None:
@@ -275,6 +320,19 @@ async def run_agent(
                     "Retomando acción HITL pendiente (run_id=%s, status=%s).",
                     pending_run.run_id,
                     pending_run.status,
+                )
+                await _emit_event(
+                    on_event,
+                    {
+                        "type": "hitl_resuming",
+                        "run_id": run_id,
+                        "hitl_run_id": pending_run.run_id,
+                        "tool_name": (
+                            pending_run.pending_action.tool_name
+                            if pending_run.pending_action is not None
+                            else "execute_query_tool"
+                        ),
+                    },
                 )
                 with active_tracer.start_span(
                     "hitl.resume_gate",
@@ -303,7 +361,17 @@ async def run_agent(
 
                 if resolved_result is None:
                     context.pending_hitl_run = pending_run
-                    return _finish("", "waiting_for_approval")
+                    await _emit_event(
+                        on_event,
+                        {
+                            "type": "waiting_for_approval",
+                            "run_id": run_id,
+                            "trace_id": active_trace.trace_id,
+                            "hitl_run_id": pending_run.run_id,
+                            "state": pending_run.model_dump(mode="json"),
+                        },
+                    )
+                    return await _finish("", "waiting_for_approval")
 
                 if resolved_result.metadata.get("error_type") in POLICY_ERROR_TYPES:
                     policy_violation_count += 1
@@ -341,6 +409,17 @@ async def run_agent(
                     )
 
                 tool_calls += 1
+                await _emit_event(
+                    on_event,
+                    {
+                        "type": "hitl_resolved",
+                        "run_id": run_id,
+                        "hitl_run_id": pending_run.run_id,
+                        "tool_name": resolved_result.metadata.get("name"),
+                        "status": pending_run.status,
+                        "ok": resolved_result.ok,
+                    },
+                )
                 trace.append(
                     {
                         "run_id": run_id,
@@ -366,7 +445,7 @@ async def run_agent(
                 if time.perf_counter() - started > max_seconds:
                     if verbose:
                         log_agent_event("warn", message="Se alcanzó el límite de tiempo.")
-                    return _finish("Se alcanzó el límite de tiempo.", "timeout")
+                    return await _finish("Se alcanzó el límite de tiempo.", "timeout")
 
                 with active_tracer.start_span(
                     f"step.{step}",
@@ -469,6 +548,15 @@ async def run_agent(
                             "event": "context_budget",
                             "budget": prepared.budget_report,
                         }
+                    )
+
+                    await _emit_event(
+                        on_event,
+                        {
+                            "type": "thinking",
+                            "run_id": run_id,
+                            "step": step,
+                        },
                     )
 
                     with active_tracer.start_span(
@@ -585,14 +673,24 @@ async def run_agent(
                             if verbose:
                                 log_agent_event("final", message=final_text)
 
-                        return _finish(final_text, "final_answer")
+                        await _emit_event(
+                            on_event,
+                            {
+                                "type": "final_answer",
+                                "run_id": run_id,
+                                "trace_id": active_trace.trace_id,
+                                "step": step,
+                                "answer": final_text,
+                            },
+                        )
+                        return await _finish(final_text, "final_answer")
 
                     if max_tool_calls is not None and tool_calls >= max_tool_calls:
                         if verbose:
                             log_agent_event(
                                 "warn", message="Se alcanzó el presupuesto de Tool Calls."
                             )
-                        return _finish(
+                        return await _finish(
                             "Se alcanzó el presupuesto de Tool Calls.", "budget"
                         )
 
@@ -601,7 +699,7 @@ async def run_agent(
                             log_agent_event(
                                 "warn", message="Decisión inválida: falta tool_name."
                             )
-                        return _finish(
+                        return await _finish(
                             "Decisión inválida: falta tool_name.",
                             "unrecoverable_error",
                         )
@@ -612,6 +710,17 @@ async def run_agent(
                             tool_name=decision.tool_name,
                             arguments=decision.arguments,
                         )
+
+                    await _emit_event(
+                        on_event,
+                        {
+                            "type": "tool_started",
+                            "run_id": run_id,
+                            "step": step,
+                            "tool_name": decision.tool_name,
+                            "arguments": sanitize_for_trace(decision.arguments),
+                        },
+                    )
 
                     call = ToolCall(
                         tool_name=decision.tool_name,
@@ -700,7 +809,7 @@ async def run_agent(
                                     evidence_used=hitl_exc.evidence,
                                     risk_level=hitl_exc.risk_level,
                                 )
-                                run_state = store.save(run_state)
+                                run_state = await asyncio.to_thread(store.save, run_state)
                                 assert run_state.pending_action is not None
                                 record_audit_event(
                                     context,
@@ -744,7 +853,19 @@ async def run_agent(
                             if resolved_result is None:
                                 context.pending_hitl_run = run_state
                                 tool_span.set_attribute("hitl_deferred", True)
-                                return _finish("", "waiting_for_approval")
+                                await _emit_event(
+                                    on_event,
+                                    {
+                                        "type": "waiting_for_approval",
+                                        "run_id": run_id,
+                                        "trace_id": active_trace.trace_id,
+                                        "step": step,
+                                        "hitl_run_id": run_state.run_id,
+                                        "tool_name": decision.tool_name,
+                                        "state": run_state.model_dump(mode="json"),
+                                    },
+                                )
+                                return await _finish("", "waiting_for_approval")
 
                             result = resolved_result
 
@@ -778,6 +899,18 @@ async def run_agent(
                     tool_calls += 1
                     observations.append(result)
 
+                    await _emit_event(
+                        on_event,
+                        {
+                            "type": "tool_finished",
+                            "run_id": run_id,
+                            "step": step,
+                            "tool_name": decision.tool_name,
+                            "ok": result.ok,
+                            "metadata": sanitize_for_trace(result.metadata),
+                        },
+                    )
+
                     if verbose:
                         log_agent_event(
                             "tool_result",
@@ -798,4 +931,4 @@ async def run_agent(
 
             if verbose:
                 log_agent_event("warn", message="Se alcanzó el máximo de pasos.")
-            return _finish("Se alcanzó el máximo de pasos.", "max_steps")
+            return await _finish("Se alcanzó el máximo de pasos.", "max_steps")

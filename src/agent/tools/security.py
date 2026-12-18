@@ -43,6 +43,7 @@ DANGEROUS_SQL_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"\bagent_memory\b", re.IGNORECASE),
     re.compile(r"\bagent_observability\b", re.IGNORECASE),
     re.compile(r"\bagent_audit\b", re.IGNORECASE),
+    re.compile(r"\bagent_app\b", re.IGNORECASE),
     re.compile(
         r"\b(pg_sleep|set_config|pg_terminate_backend|pg_cancel_backend|"
         r"pg_reload_conf|lo_import|lo_export|lo_unlink|dblink|dblink_exec)\s*\(",

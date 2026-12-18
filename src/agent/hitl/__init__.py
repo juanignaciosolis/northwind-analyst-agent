@@ -32,6 +32,9 @@ from src.agent.hitl.state import (
     utc_now_iso,
 )
 
+from src.agent.hitl.postgres_store import (
+    PostgresCheckpointStore)
+
 __all__ = [
     "AgentRunState",
     "DecisionKind",
@@ -40,6 +43,7 @@ __all__ = [
     "HumanDecisionCallback",
     "InvalidTransitionError",
     "JsonCheckpointStore",
+    "PostgresCheckpointStore",
     "PENDING_HITL_STATUSES",
     "PendingAction",
     "ProposedAction",

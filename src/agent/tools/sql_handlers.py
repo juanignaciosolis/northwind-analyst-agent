@@ -11,6 +11,18 @@ from src.agent.tools.schemas import QuerySchema, SummarizeSchema
 INLINE_ROW_THRESHOLD = 24
 
 
+def _deduplicate_columns(raw_columns: list[str]) -> list[str]:
+    """Desambigua nombres de columnas repetidos (ej. ['max', 'max'] -> ['max', 'max_2'])."""
+    seen: dict[str, int] = {}
+    unique: list[str] = []
+    for col in raw_columns:
+        col_str = str(col)
+        count = seen.get(col_str, 0) + 1
+        seen[col_str] = count
+        unique.append(col_str if count == 1 else f"{col_str}_{count}")
+    return unique
+
+
 def execute_query_tool(
     args: QuerySchema | dict[str, Any],
     context: ExecutionContext | None = None,
@@ -34,7 +46,7 @@ def execute_query_tool(
                     cur.execute("SELECT set_config('statement_timeout', '5000', true);")
                     cur.execute(query)
                     filas = cur.fetchall()
-                    columnas = [desc[0] for desc in cur.description]
+                    columnas = _deduplicate_columns([desc[0] for desc in cur.description])
                     df = pd.DataFrame(filas, columns=columnas)
 
         dataset_id = "ds_ephemeral"

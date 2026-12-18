@@ -394,6 +394,7 @@ def create_plotly_chart_tool(
             content=json.dumps(response_payload),
             metadata={
                 "chart_id": chart_id,
+                "title": params.title or chart_id,
                 "file_path": str(html_path),
                 "dataset_id": params.dataset_id,
                 "has_filter": bool(params.filter_column),
@@ -437,9 +438,11 @@ def export_excel_tool(
 
     try:
         artifacts_dir = _get_artifacts_dir()
-        excel_id = f"excel_{uuid.uuid4().hex[:8]}"
+        short_id = uuid.uuid4().hex[:8]
+        excel_id = f"excel_{short_id}"
         safe_stem = _sanitize_filename(params.file_name, excel_id)
-        file_path = artifacts_dir / f"{safe_stem}.xlsx"
+        final_stem = f"{safe_stem}_{short_id}" if params.file_name else safe_stem
+        file_path = artifacts_dir / f"{final_stem}.xlsx"
 
         with pd.ExcelWriter(file_path, engine="openpyxl") as writer:
             df.to_excel(writer, index=False, sheet_name=params.sheet_name)
@@ -464,6 +467,7 @@ def export_excel_tool(
             content=json.dumps(payload, ensure_ascii=False),
             metadata={
                 "excel_id": excel_id,
+                "title": params.file_name or safe_stem,
                 "file_path": str(file_path),
                 "dataset_id": params.dataset_id,
                 "rows_exported": len(df),
@@ -817,9 +821,11 @@ def generate_html_report_tool(
 </html>
 """
 
-        report_id = f"report_{uuid.uuid4().hex[:8]}"
+        short_id = uuid.uuid4().hex[:8]
+        report_id = f"report_{short_id}"
         safe_stem = _sanitize_filename(params.file_name, report_id)
-        file_path = artifacts_dir / f"{safe_stem}.html"
+        final_stem = f"{safe_stem}_{short_id}" if params.file_name else safe_stem
+        file_path = artifacts_dir / f"{final_stem}.html"
         file_path.write_text(full_html, encoding="utf-8")
 
         payload = {
@@ -837,6 +843,7 @@ def generate_html_report_tool(
             content=json.dumps(payload, ensure_ascii=False),
             metadata={
                 "report_id": report_id,
+                "title": params.title,
                 "file_path": str(file_path),
                 "blocks_count": len(params.blocks),
                 "max_blocks": max_blocks,
