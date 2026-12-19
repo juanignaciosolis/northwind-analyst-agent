@@ -61,56 +61,60 @@ class ArtifactService:
         return candidate
 
     def register_from_observations(
-        self,
-        *,
-        session_id: str,
-        user_id: str,
-        run_id: str,
-        trace_id: str | None,
-        observations: list[Any],
-    ) -> list[dict[str, Any]]:
-        """Persiste en `agent_app.message_artifacts` los gráficos, reportes y Excel exitosos."""
-        created: list[dict[str, Any]] = []
-        for obs in observations:
-            ok = getattr(obs, "ok", None)
-            metadata = getattr(obs, "metadata", None)
-            if ok is None and isinstance(obs, dict):
-                ok = obs.get("ok")
-                metadata = obs.get("metadata")
-            if not ok or not isinstance(metadata, dict):
-                continue
+            self,
+            *,
+            session_id: str,
+            user_id: str,
+            run_id: str,
+            trace_id: str | None,
+            observations: list[Any],
+            assistant_message_id: int | None = None,
+        ) -> list[dict[str, Any]]:
+            """Persiste en `agent_app.message_artifacts` los entregables exitosos anclados al mensaje."""
+            created: list[dict[str, Any]] = []
+            for obs in observations:
+                ok = getattr(obs, "ok", None)
+                metadata = getattr(obs, "metadata", None)
+                if ok is None and isinstance(obs, dict):
+                    ok = obs.get("ok")
+                    metadata = obs.get("metadata")
+                if not ok or not isinstance(metadata, dict):
+                    continue
 
-            tool_name = str(metadata.get("name") or metadata.get("tool") or "")
-            spec = ARTIFACT_TOOL_MAP.get(tool_name)
-            if spec is None:
-                continue
+                tool_name = str(metadata.get("name") or metadata.get("tool") or "")
+                spec = ARTIFACT_TOOL_MAP.get(tool_name)
+                if spec is None:
+                    continue
 
-            kind, id_key = spec
-            artifact_id = str(metadata.get(id_key) or "").strip()
-            file_path = str(metadata.get("file_path") or "").strip()
-            if not artifact_id or not file_path:
-                continue
+                kind, id_key = spec
+                artifact_id = str(metadata.get(id_key) or "").strip()
+                file_path = str(metadata.get("file_path") or "").strip()
+                if not artifact_id or not file_path:
+                    continue
 
-            title = str(metadata.get("title") or Path(file_path).stem)
-            extra_meta = {
-                k: metadata[k]
-                for k in ("dataset_id", "has_filter", "rows_exported", "blocks_count")
-                if k in metadata
-            }
-            created.append(
-                self.register(
-                    artifact_id=artifact_id,
-                    session_id=session_id,
-                    user_id=user_id,
-                    run_id=run_id,
-                    trace_id=trace_id,
-                    kind=kind,
-                    title=title,
-                    file_path=file_path,
-                    metadata=extra_meta,
+                title = str(metadata.get("title") or Path(file_path).stem)
+                extra_meta: dict[str, Any] = {
+                    k: metadata[k]
+                    for k in ("dataset_id", "has_filter", "rows_exported", "blocks_count")
+                    if k in metadata
+                }
+                if assistant_message_id is not None:
+                    extra_meta["assistant_message_id"] = int(assistant_message_id)
+
+                created.append(
+                    self.register(
+                        artifact_id=artifact_id,
+                        session_id=session_id,
+                        user_id=user_id,
+                        run_id=run_id,
+                        trace_id=trace_id,
+                        kind=kind,
+                        title=title,
+                        file_path=file_path,
+                        metadata=extra_meta,
+                    )
                 )
-            )
-        return created
+            return created
 
     def register(
         self,

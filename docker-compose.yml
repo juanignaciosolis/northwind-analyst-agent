@@ -1,5 +1,5 @@
 services:
-  # 1. El motor de la base de datos con el volumen local explicitado
+  # 1. Motor de base de datos PostgreSQL 17 con volumen local persistente
   postgres_db:
     image: postgres:17
     container_name: northwind
@@ -17,9 +17,12 @@ services:
       timeout: 3s
       retries: 5
 
-  # 2. El contenedor efímero de Python que puebla la base y muere
+  # 2. Contenedor efímero que inicializa/puebla la base reutilizando la misma imagen
   db_initializer:
-    image: python:3.12-slim
+    image: northwind-analyst-app:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
     container_name: database_init
     volumes:
       - .:/app
@@ -29,10 +32,8 @@ services:
       - DB_USER=${DB_USER}
       - DB_PASSWORD=${DB_PASSWORD}
       - DB_NAME=${DB_NAME}
-      - DB_PORT=${DB_PORT}
-      - PIP_DISABLE_PIP_VERSION_CHECK=1
-      - PIP_ROOT_USER_ACTION=ignore
-    command: sh -c "pip install --no-cache-dir -r requirements-init.txt && python database_init.py"
+      - DB_PORT=5432
+    command: python database_init.py
     depends_on:
       postgres_db:
         condition: service_healthy
@@ -50,7 +51,70 @@ services:
       - pgadmin_data:/var/lib/pgadmin
     restart: unless-stopped
     depends_on:
-      - postgres_db
+      postgres_db:
+        condition: service_healthy
+
+  # 4. Backend FastAPI (agente, HITL, artefactos, observabilidad y evals)
+  api:
+    image: northwind-analyst-app:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: northwind_api
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DB_HOST: postgres_db
+      DB_PORT: "5432"
+      ARTIFACTS_DIR: /app/src/agent/artifacts
+      CHARTS_DIR: /app/src/agent/artifacts
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./src/agent/artifacts:/app/src/agent/artifacts
+      - ./artifacts/evals:/app/artifacts/evals
+    depends_on:
+      postgres_db:
+        condition: service_healthy
+    command: >
+      python -m uvicorn src.api.main:app
+      --host 0.0.0.0
+      --port 8000
+      --workers 1
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8000/health/live || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  # 5. Frontend Streamlit (chat analítico y monitor de observabilidad)
+  ui:
+    image: northwind-analyst-app:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: northwind_ui
+    restart: unless-stopped
+    environment:
+      API_BASE_URL: http://api:8000
+    ports:
+      - "8501:8501"
+    depends_on:
+      api:
+        condition: service_healthy
+    command: >
+      python -m streamlit run src/ui/app.py
+      --server.address 0.0.0.0
+      --server.port 8501
+      --server.headless true
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8501/_stcore/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
 
 volumes:
   northwind: # Tu volumen nombrado para persistencia local

@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import logging
 import re
 from typing import Any
+import unicodedata
 import uuid
 
 from psycopg_pool import ConnectionPool
@@ -18,7 +19,9 @@ from src.agent.hitl.state import (
     apply_human_decision,
 )
 from src.agent.llm import LLMProvider
-from src.agent.memory import Conversation, InMemoryDataStore, MemoryScope, PostgresMemoryStore
+from src.agent.memory.conversational import Conversation
+from src.agent.memory.persistent import MemoryScope, PostgresMemoryStore
+from src.agent.memory.working import InMemoryDataStore
 from src.agent.observability import PostgresAuditStore, PostgresTracer
 from src.agent.runtime import decide_next, run_agent
 from src.agent.skills import SkillLoader
@@ -38,6 +41,49 @@ logger = logging.getLogger(__name__)
 
 _SAFE_SCHEMA_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
 _TIKTOKEN_ENC = tiktoken.get_encoding("cl100k_base")
+
+_PUNCT_RE = re.compile(r"[¿?¡!.,;:_\-–—()\"']+")
+_GREETING_ONLY_RE = re.compile(
+    r"^(?:"
+    r"hola+|buenas?(?:\s+(?:dias?|tardes?|noches?))?|buen\s+dia|hey+|hi+|hello+|saludos?"
+    r"|que\s+tal|como\s+(?:andas?|estas?|va|te\s+va)|todo\s+bien"
+    r")(?:\s+(?:northwind|agente|asistente|bot|che|todo\s+bien|como\s+(?:andas?|estas?|va|te\s+va)|que\s+tal|y\s+vos))*$"
+)
+
+
+def match_greeting_reply(message: str, display_name: str = "") -> str | None:
+    """Detecta saludos puros en Python sin invocar al LLM (0 tokens, latencia mínima)."""
+    raw = str(message or "").strip()
+    if not raw or len(raw) > 64:
+        return None
+
+    normalized = unicodedata.normalize("NFKD", raw.lower())
+    without_accents = "".join(ch for ch in normalized if not unicodedata.combining(ch))
+    cleaned = " ".join(_PUNCT_RE.sub(" ", without_accents).split())
+    if not cleaned or not _GREETING_ONLY_RE.fullmatch(cleaned):
+        return None
+
+    first_name = ""
+    clean_name = display_name.strip()
+    if clean_name and clean_name.lower() not in {"administrador", "analista northwind"}:
+        first_name = f", {clean_name.split()[0]}"
+
+    if cleaned.startswith("buen dia") or cleaned.startswith("buenos dias"):
+        opener = f"¡Buen día{first_name}!"
+    elif cleaned.startswith("buenas tardes"):
+        opener = f"¡Buenas tardes{first_name}!"
+    elif cleaned.startswith("buenas noches"):
+        opener = f"¡Buenas noches{first_name}!"
+    elif "como andas" in cleaned or "como estas" in cleaned or "todo bien" in cleaned or "que tal" in cleaned:
+        opener = f"¡Hola{first_name}! Todo bien por acá, listo para trabajar."
+    else:
+        opener = f"¡Hola{first_name}!"
+
+    return (
+        f"{opener} Soy tu asistente analítico de **Northwind**.\n\n"
+        "Podés pedirme consultas sobre ventas, clientes o productos, gráficos interactivos, "
+        "exportaciones a Excel o reportes ejecutivos en HTML. ¿Con qué arrancamos?"
+    )
 
 
 def _fast_token_counter(text: str) -> int:
@@ -280,14 +326,49 @@ class AgentAppService:
             raise PermissionError("No tenés permiso para acceder a este hilo.")
         return summary
 
+    def _anchor_artifacts_to_messages(
+        self,
+        messages: list[dict[str, Any]],
+        artifacts: list[dict[str, Any]],
+    ) -> None:
+        """Asocia cada artefacto a su mensaje de asistente exacto (con fallback por timestamp)."""
+        assistant_msgs = [m for m in messages if m["role"] == "assistant"]
+        if not assistant_msgs or not artifacts:
+            return
+
+        by_msg_id = {
+            int(m["message_id"]): m
+            for m in assistant_msgs
+            if m.get("message_id") is not None
+        }
+
+        for art in artifacts:
+            meta = art.get("metadata") or {}
+            linked_id = meta.get("assistant_message_id")
+            if linked_id is not None and int(linked_id) in by_msg_id:
+                by_msg_id[int(linked_id)]["artifacts"].append(art)
+                continue
+
+            art_ts = art.get("created_at")
+            target_msg = None
+            if art_ts is not None:
+                for candidate in assistant_msgs:
+                    msg_ts = candidate.get("created_at")
+                    if msg_ts is not None and msg_ts >= art_ts:
+                        target_msg = candidate
+                        break
+            if target_msg is None:
+                target_msg = assistant_msgs[-1]
+            target_msg["artifacts"].append(art)
+
     def get_thread_detail(self, session_id: str, user: UserProfile) -> dict[str, Any]:
-        """Devuelve cabecera, historial completo de mensajes, artefactos y HITL pendiente."""
+        """Devuelve cabecera, mensajes con artefactos anclados y HITL pendiente."""
         thread = self._get_authorized_thread_row(session_id, user)
         with self.rw_pool.connection() as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     f"""
-                    SELECT role, content
+                    SELECT message_id, role, content, created_at
                     FROM {self.memory_schema}.conversation_messages
                     WHERE session_id = %s
                     ORDER BY message_id ASC;
@@ -295,8 +376,14 @@ class AgentAppService:
                     (session_id,),
                 )
                 messages = [
-                    {"role": str(role), "content": str(content or "")}
-                    for role, content in cur.fetchall()
+                    {
+                        "message_id": int(msg_id),
+                        "role": str(role),
+                        "content": str(content or ""),
+                        "created_at": created_at,
+                        "artifacts": [],
+                    }
+                    for msg_id, role, content, created_at in cur.fetchall()
                     if role in ("user", "assistant")
                 ]
 
@@ -305,6 +392,8 @@ class AgentAppService:
             user_id=user.user_id,
             is_admin=user.app_role == "admin",
         )
+        self._anchor_artifacts_to_messages(messages, artifacts)
+
         pending = self.checkpoint_store.find_pending_by_thread(session_id)
         active_job_run_id = self.run_manager.get_active_run_for_session(session_id)
 
@@ -356,13 +445,25 @@ class AgentAppService:
         return self._get_authorized_thread_row(session_id, user)
 
     def delete_thread(self, session_id: str, user: UserProfile) -> None:
-        """Elimina un hilo y limpia su Working Memory efímera."""
+        """Elimina completamente un hilo, sus mensajes, artefactos, HITL y Working Memory."""
         self._get_authorized_thread_row(session_id, user)
         with self.rw_pool.connection() as conn:
             with conn.transaction():
                 with conn.cursor() as cur:
                     cur.execute(
+                        f"DELETE FROM {self.app_schema}.hitl_checkpoints WHERE thread_id = %s;",
+                        (session_id,),
+                    )
+                    cur.execute(
+                        f"DELETE FROM {self.app_schema}.message_artifacts WHERE session_id = %s;",
+                        (session_id,),
+                    )
+                    cur.execute(
                         f"DELETE FROM {self.app_schema}.threads WHERE session_id = %s;",
+                        (session_id,),
+                    )
+                    cur.execute(
+                        f"DELETE FROM {self.memory_schema}.conversation_messages WHERE session_id = %s;",
                         (session_id,),
                     )
                     cur.execute(
@@ -408,6 +509,21 @@ class AgentAppService:
                         (provider, session_id),
                     )
 
+    def _get_latest_assistant_message_id(self, session_id: str) -> int | None:
+        with self.rw_pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"""
+                    SELECT MAX(message_id)
+                    FROM {self.memory_schema}.conversation_messages
+                    WHERE session_id = %s
+                      AND role = 'assistant';
+                    """,
+                    (session_id,),
+                )
+                row = cur.fetchone()
+        return int(row[0]) if row and row[0] is not None else None
+
     def list_memories(
         self,
         user: UserProfile,
@@ -415,7 +531,8 @@ class AgentAppService:
         session_id: str | None = None,
         limit: int = 50,
     ) -> list[dict[str, Any]]:
-        """Lista las memorias activas y vigentes del usuario dentro de su scope."""
+        """Lista todas las memorias permanentes activas del usuario (cross-sesión)."""
+        _ = session_id
         project_id = _resolve_project_id(user)
         now = datetime.now(timezone.utc)
         clauses = [
@@ -424,11 +541,7 @@ class AgentAppService:
             "status = 'active'",
             "(expires_at IS NULL OR expires_at > %s)",
         ]
-        params: list[Any] = [user.user_id, project_id, now]
-        if session_id:
-            clauses.append("(session_id = '' OR session_id = %s)")
-            params.append(session_id)
-        params.append(max(1, min(100, int(limit))))
+        params: list[Any] = [user.user_id, project_id, now, max(1, min(100, int(limit)))]
 
         with self.rw_pool.connection() as conn:
             with conn.cursor() as cur:
@@ -460,14 +573,42 @@ class AgentAppService:
         ]
 
     def delete_memory(self, user: UserProfile, memory_id: str) -> bool:
-        """Realiza borrado lógico de una memoria verificando pertenencia al scope del usuario."""
-        scope = MemoryScope(
+        """Borra lógicamente una memoria del usuario (global o heredada de una sesión previa)."""
+        project_id = _resolve_project_id(user)
+        global_scope = MemoryScope(
             user_id=user.user_id,
-            project_id=_resolve_project_id(user),
+            project_id=project_id,
             course_id="",
             session_id="",
         )
-        return self.memory_store.delete(memory_id, scope)
+        if self.memory_store.delete(memory_id, global_scope):
+            return True
+
+        with self.rw_pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"""
+                    SELECT session_id, course_id
+                    FROM {self.memory_schema}.memory
+                    WHERE memory_id = %s
+                      AND user_id = %s
+                      AND project_id = %s
+                      AND status = 'active'
+                    LIMIT 1;
+                    """,
+                    (memory_id, user.user_id, project_id),
+                )
+                row = cur.fetchone()
+        if row is None:
+            return False
+
+        legacy_scope = MemoryScope(
+            user_id=user.user_id,
+            project_id=project_id,
+            course_id=str(row[1] or ""),
+            session_id=str(row[0] or ""),
+        )
+        return self.memory_store.delete(memory_id, legacy_scope)
 
     def _build_context(
         self,
@@ -521,22 +662,17 @@ class AgentAppService:
         user_message: str,
         provider_name: str,
         agent_result: dict[str, Any],
+        update_auto_title: bool = True,
     ) -> list[dict[str, Any]]:
-        artifacts = await asyncio.to_thread(
-            self.artifact_service.register_from_observations,
-            session_id=session_id,
-            user_id=user.user_id,
-            run_id=str(agent_result["run_id"]),
-            trace_id=agent_result.get("trace_id"),
-            observations=list(agent_result.get("observations") or []),
-        )
         answer = str(agent_result.get("answer") or "")
         stop_reason = str(agent_result.get("stop_reason") or "")
+        assistant_message_id: int | None = None
 
         if stop_reason == "final_answer" and answer.strip():
-            def _save_messages() -> None:
+            def _save_messages_and_get_id() -> int | None:
                 conv.add("user", user_message)
                 conv.add("assistant", answer)
+                msg_id = self._get_latest_assistant_message_id(session_id)
                 if (
                     len(conv.messages) > self.cfg.context_keep_last_messages
                     and self.cfg.gemini_api_key_value()
@@ -545,13 +681,24 @@ class AgentAppService:
                         conv.compact(keep_last=self.cfg.context_keep_last_messages)
                     except Exception as exc:
                         logger.warning("Compactación conversacional omitida: %s", exc)
+                return msg_id
 
-            await asyncio.to_thread(_save_messages)
+            assistant_message_id = await asyncio.to_thread(_save_messages_and_get_id)
+
+        artifacts = await asyncio.to_thread(
+            self.artifact_service.register_from_observations,
+            session_id=session_id,
+            user_id=user.user_id,
+            run_id=str(agent_result["run_id"]),
+            trace_id=agent_result.get("trace_id"),
+            observations=list(agent_result.get("observations") or []),
+            assistant_message_id=assistant_message_id,
+        )
 
         await asyncio.to_thread(
             self._touch_thread,
             session_id,
-            auto_title_from=user_message,
+            auto_title_from=user_message if update_auto_title else None,
             provider=provider_name,
         )
         return artifacts
@@ -564,7 +711,7 @@ class AgentAppService:
         message: str,
         provider: str | None = None,
     ) -> dict[str, Any]:
-        """Encola un nuevo turno del agente en `RunQueueManager` y devuelve `202 Accepted`."""
+        """Encola un turno en `RunQueueManager`; saludos puros se responden sin llamar al LLM."""
         thread = await asyncio.to_thread(self._get_authorized_thread_row, session_id, user)
         pending = await asyncio.to_thread(
             self.checkpoint_store.find_pending_by_thread,
@@ -578,6 +725,7 @@ class AgentAppService:
 
         provider_name, client = self._resolve_provider(provider or thread["provider"])
         job_run_id = f"job-{uuid.uuid4().hex[:10]}"
+        direct_greeting = match_greeting_reply(message, display_name=user.display_name)
 
         async def _worker(
             emit: Callable[[dict[str, Any]], Awaitable[None]],
@@ -589,6 +737,40 @@ class AgentAppService:
                 schema=self.memory_schema,
                 user_id=user.user_id,
             )
+
+            if direct_greeting is not None:
+                direct_result = {
+                    "run_id": job_run_id,
+                    "trace_id": None,
+                    "answer": direct_greeting,
+                    "user_message": message,
+                    "trace": [],
+                    "observations": [],
+                    "stop_reason": "final_answer",
+                }
+                await self._persist_turn_completion(
+                    conv=conv,
+                    session_id=session_id,
+                    user=user,
+                    user_message=message,
+                    provider_name=provider_name,
+                    agent_result=direct_result,
+                    update_auto_title=False,
+                )
+                await emit(
+                    {
+                        "type": "turn_completed",
+                        "label": "Listo",
+                        "run_id": job_run_id,
+                        "trace_id": None,
+                        "stop_reason": "final_answer",
+                        "answer": direct_greeting,
+                        "artifacts": [],
+                        "hitl_state": None,
+                    }
+                )
+                return {**direct_result, "artifacts": [], "hitl_state": None}
+
             context = self._build_context(
                 user=user,
                 session_id=session_id,

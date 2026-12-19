@@ -290,47 +290,103 @@ MemoryKind = Literal[
     "analysis_pattern",
 ]
 
+_MEMORY_KIND_GUIDE = (
+    "Categoría obligatoria de memoria. Usá exactamente una según el contenido: "
+    "'user_preference' = preferencias de formato, idioma, moneda, cantidad de ítems en rankings (ej. Top 5) o estilo de gráficos/reportes; "
+    "'business_rule' = reglas de negocio o filtros obligatorios (ej. excluir clientes de prueba o considerar solo ciertos países); "
+    "'user_correction' = correcciones explícitas del usuario a un criterio o supuesto previo del agente; "
+    "'kpi_definition' = fórmulas o definiciones acordadas de métricas/KPIs (ej. margen neto = ventas - costo); "
+    "'analysis_pattern' = metodología o estructura recurrente preferida para analizar un tema."
+)
+
 
 class RecallMemoryArgs(BaseModel):
-    """Argumentos para recuperar memorias activas y durables del usuario."""
+    """Recupera memorias permanentes del usuario entre conversaciones."""
 
     query: str | None = Field(
         default=None,
-        description="Texto o palabra clave para buscar en `key` o en el contenido de memoria.",
+        description=(
+            "Texto opcional para filtrar por palabra clave en key o valor. "
+            "Dejalo vacío (null) para traer todas las memorias relevantes del usuario."
+        ),
     )
     kinds: list[MemoryKind] | None = Field(
         default=None,
         description=(
-            "Lista opcional de tipos a filtrar: user_preference, business_rule, "
-            "user_correction, kpi_definition, analysis_pattern."
+            "Filtro opcional de categorías. POR DEFECTO OMITILO (null) para recuperar "
+            "TODAS las categorías activas a la vez (incluyendo `user_preference`, "
+            "`business_rule`, `kpi_definition`, `user_correction` y `analysis_pattern`) "
+            "y no perder preferencias del usuario como límites de Top N o formatos."
         ),
     )
-    limit: int = Field(default=5, ge=1, le=20)
+    limit: int = Field(
+        default=10,
+        ge=1,
+        le=25,
+        description="Cantidad máxima de memorias activas a devolver (por defecto 10).",
+    )
 
 
 class SaveMemoryArgs(BaseModel):
-    """Argumentos para persistir una nueva memoria durable confirmada."""
+    """Guarda una nueva memoria permanente del usuario válida en todas sus conversaciones."""
 
-    kind: MemoryKind = Field(...)
-    key: str = Field(..., min_length=1)
-    value: Any = Field(...)
-    source: str = Field(default="user_explicit")
-    confirmed: bool = Field(default=True)
-    durable: bool = Field(default=True)
-    confidence: float = Field(default=1.0, ge=0.0, le=1.0)
-    priority: int = Field(default=5, ge=1, le=10)
-    allow_duplicate_key: bool = Field(default=False)
+    kind: MemoryKind = Field(description=_MEMORY_KIND_GUIDE)
+    key: str = Field(
+        min_length=1,
+        max_length=120,
+        description=(
+            "Identificador corto en snake_case (ej. 'limite_top_elementos', "
+            "'moneda_preferida', 'definicion_margen_neto')."
+        ),
+    )
+    value: Any = Field(
+        description=(
+            "Valor concreto a recordar (número, texto, booleano, lista o JSON). "
+            "Ej.: 5, 'USD', 'Excluir pedidos cancelados'."
+        )
+    )
+    source: str = Field(
+        default="user_explicit",
+        description="Origen de la memoria (por defecto 'user_explicit').",
+    )
+    confidence: float = Field(
+        default=1.0,
+        ge=0.0,
+        le=1.0,
+        description="Nivel de confianza entre 0.0 y 1.0.",
+    )
+    priority: int = Field(
+        default=5,
+        ge=1,
+        le=10,
+        description="Prioridad de recuperación (1 a 10; 10 es máxima prioridad).",
+    )
+    confirmed: bool = Field(
+        default=True,
+        description="Debe ser True: solo guardar preferencias/reglas confirmadas por el usuario.",
+    )
+    durable: bool = Field(
+        default=True,
+        description="Debe ser True: solo guardar reglas durables (no datos temporales de un solo turno).",
+    )
+    allow_duplicate_key: bool = Field(
+        default=False,
+        description="Dejar en False para evitar duplicados; si la key ya existe usar `supersede_memory_tool`.",
+    )
 
 
 class SupersedeMemoryArgs(BaseModel):
-    """Argumentos para reemplazar atómicamente una memoria activa existente."""
+    """Reemplaza una memoria activa previa por una versión actualizada."""
 
-    old_memory_id: str = Field(..., min_length=1)
-    kind: MemoryKind = Field(...)
-    key: str = Field(..., min_length=1)
-    value: Any = Field(...)
-    source: str = Field(default="user_correction")
-    confirmed: bool = Field(default=True)
-    durable: bool = Field(default=True)
+    old_memory_id: str = Field(
+        min_length=1,
+        description="UUID exacto de la memoria activa a reemplazar (obtenido con `recall_memory_tool`).",
+    )
+    kind: MemoryKind = Field(description=_MEMORY_KIND_GUIDE)
+    key: str = Field(min_length=1, max_length=120, description="Clave en snake_case de la memoria actualizada.")
+    value: Any = Field(description="Nuevo valor actualizado a persistir.")
+    source: str = Field(default="user_explicit", description="Origen de la actualización.")
     confidence: float = Field(default=1.0, ge=0.0, le=1.0)
     priority: int = Field(default=5, ge=1, le=10)
+    confirmed: bool = Field(default=True)
+    durable: bool = Field(default=True)

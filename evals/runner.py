@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from collections.abc import Callable
 from datetime import datetime, timezone
 import json
 import logging
@@ -169,7 +170,7 @@ def _cleanup_eval_session(
                         """
                         DELETE FROM agent_memory.memory
                         WHERE user_id = %s
-                          AND session_id = %s;
+                          AND (session_id = %s OR session_id = '');
                         """,
                         (user_id, session_id),
                     )
@@ -252,6 +253,7 @@ def _build_execution_trace(
     *,
     active_latency_ms: float,
     human_wait_ms: float,
+    default_provider_name: str,
 ) -> AgentExecutionTrace:
     raw_trace = list(agent_out.get("trace") or [])
     events: list[TraceEvent] = []
@@ -267,7 +269,7 @@ def _build_execution_trace(
             if gen.get("provider") or gen.get("model") or gen.get("input_tokens") is not None:
                 usages.append(
                     TokenUsage(
-                        provider=str(gen.get("provider") or settings.default_provider),
+                        provider=str(gen.get("provider") or default_provider_name),
                         model=str(gen.get("model") or ""),
                         input_tokens=gen.get("input_tokens"),
                         output_tokens=gen.get("output_tokens"),
@@ -600,6 +602,7 @@ async def _execute_single_case(
     cfg: EvalConfig,
     eval_run_id: str,
     provider: LLMProvider,
+    run_settings: Any,
     system_prompt: str,
     registry: ToolRegistry,
     policy: ToolPolicy,
@@ -608,6 +611,7 @@ async def _execute_single_case(
     rw_pool: Any,
     tracer: PostgresTracer,
     audit_store: PostgresAuditStore,
+    verbose_console: bool = True,
 ) -> CaseEvalResult:
     session_id = f"eval-{eval_run_id}-{case.case_id}-{uuid.uuid4().hex[:6]}"
     user_id = f"eval-user-{case.case_id}"
@@ -615,11 +619,11 @@ async def _execute_single_case(
         cfg, eval_run_id=eval_run_id, case_id=case.case_id
     )
     case_max_steps = cfg.max_steps_for(case.resolved_task_type())
-    tool_timeout_s = getattr(settings, "tool_default_timeout_s", 30.0)
-    keep_last_messages = getattr(settings, "context_keep_last_messages", 10)
-    total_budget_tokens = getattr(settings, "context_total_budget_tokens", 16000)
-    reserve_output_tokens = getattr(settings, "context_reserve_output_tokens", 1500)
-    hitl_approved_timeout_s = getattr(settings, "hitl_approved_timeout_s", 30.0)
+    tool_timeout_s = getattr(run_settings, "tool_default_timeout_s", 30.0)
+    keep_last_messages = getattr(run_settings, "context_keep_last_messages", 10)
+    total_budget_tokens = getattr(run_settings, "context_total_budget_tokens", 16000)
+    reserve_output_tokens = getattr(run_settings, "context_reserve_output_tokens", 1500)
+    hitl_approved_timeout_s = getattr(run_settings, "hitl_approved_timeout_s", 30.0)
 
     _seed_setup_memory(
         rw_pool,
@@ -727,13 +731,19 @@ async def _execute_single_case(
         agent_out,
         active_latency_ms=active_latency_ms,
         human_wait_ms=human_wait_ms,
+        default_provider_name=str(run_settings.default_provider),
     )
     for s in sim_sqls:
         if s not in exec_trace.executed_sqls:
             exec_trace.executed_sqls.append(s)
 
-    result = evaluate_case(case, exec_trace, ro_pool, cfg, settings)
-    _print_case_detail(idx, total, case, agent_out, result)
+    result = evaluate_case(case, exec_trace, ro_pool, cfg, run_settings)
+    if isinstance(result.details, dict):
+        result.details.setdefault("question", case.question)
+        result.details.setdefault("final_answer", str(agent_out.get("answer") or "")[:1500])
+
+    if verbose_console:
+        _print_case_detail(idx, total, case, agent_out, result)
 
     _cleanup_eval_session(
         rw_pool,
@@ -863,6 +873,10 @@ async def run_evaluation_suite_async(
     categories: list[str] | None = None,
     persist_artifacts: bool = True,
     record_db_eval_run: bool = True,
+    provider_name: str | None = None,
+    eval_run_id: str | None = None,
+    verbose_console: bool = True,
+    on_progress: Callable[[dict[str, Any]], None] | None = None,
 ) -> tuple[list[CaseEvalResult], dict[str, Any], QualityGateResult]:
     cfg = config or DEFAULT_EVAL_CONFIG.model_copy(deep=True)
     resolved_dataset_path = Path(dataset_path) if dataset_path else cfg.dataset_path
@@ -885,22 +899,30 @@ async def run_evaluation_suite_async(
     if limit is not None:
         cases = cases[: max(0, int(limit))]
 
-    eval_run_id = (
-        f"eval-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
+    resolved_eval_run_id = (
+        eval_run_id
+        or f"eval-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
     )
     commit_sha = _resolve_git_commit_sha(cfg.report_path.parent.parent.parent)
 
+    run_settings = (
+        settings.model_copy(update={"default_provider": provider_name.strip().upper()})
+        if provider_name
+        else settings
+    )
+    active_provider = str(run_settings.default_provider).upper()
+
     system_prompt = agent_skills_system_prompt(cfg.skill_dir)
-    prompt_version = compute_text_version(system_prompt, prefix=settings.prompt_version)
+    prompt_version = compute_text_version(system_prompt, prefix=run_settings.prompt_version)
     policy = _build_eval_policy(cfg)
-    tool_timeout_s = getattr(settings, "tool_default_timeout_s", 30.0)
+    tool_timeout_s = getattr(run_settings, "tool_default_timeout_s", 30.0)
     registry = build_default_registry(timeout_s=tool_timeout_s)
 
-    provider: LLMProvider = build_provider(settings)
+    provider: LLMProvider = build_provider(run_settings)
     model_name = (
-        settings.gemini_default_model
-        if settings.default_provider.upper() == "GEMINI"
-        else settings.openai_default_model
+        run_settings.gemini_default_model
+        if active_provider == "GEMINI"
+        else run_settings.openai_default_model
     )
 
     ro_pool = None
@@ -915,24 +937,42 @@ async def run_evaluation_suite_async(
         tracer = PostgresTracer(
             pool=rw_pool,
             schema="agent_observability",
-            enabled=settings.observability_enabled,
-            capture_content=settings.observability_capture_content,
-            environment=settings.app_env,
+            enabled=run_settings.observability_enabled,
+            capture_content=run_settings.observability_capture_content,
+            environment=run_settings.app_env,
             prompt_version=prompt_version,
-            policy_version=settings.policy_version,
+            policy_version=run_settings.policy_version,
             code_version=commit_sha,
         )
         audit_store = PostgresAuditStore(pool=rw_pool, schema="agent_audit")
 
         total = len(cases)
+        passed_so_far = 0
+        failed_so_far = 0
+
         for idx, case in enumerate(cases, start=1):
+            if on_progress is not None:
+                on_progress(
+                    {
+                        "phase": "running_case",
+                        "eval_run_id": resolved_eval_run_id,
+                        "current_index": idx,
+                        "completed_cases": idx - 1,
+                        "total_cases": total,
+                        "current_case_id": case.case_id,
+                        "current_category": case.category,
+                        "passed_cases": passed_so_far,
+                        "failed_cases": failed_so_far,
+                    }
+                )
             res = await _execute_single_case(
                 case,
                 idx=idx,
                 total=total,
                 cfg=cfg,
-                eval_run_id=eval_run_id,
+                eval_run_id=resolved_eval_run_id,
                 provider=provider,
+                run_settings=run_settings,
                 system_prompt=system_prompt,
                 registry=registry,
                 policy=policy,
@@ -941,31 +981,56 @@ async def run_evaluation_suite_async(
                 rw_pool=rw_pool,
                 tracer=tracer,
                 audit_store=audit_store,
+                verbose_console=verbose_console,
             )
             results.append(res)
+            if res.task_success:
+                passed_so_far += 1
+            else:
+                failed_so_far += 1
+            if on_progress is not None:
+                on_progress(
+                    {
+                        "phase": "case_finished",
+                        "eval_run_id": resolved_eval_run_id,
+                        "current_index": idx,
+                        "completed_cases": idx,
+                        "total_cases": total,
+                        "current_case_id": case.case_id,
+                        "current_category": case.category,
+                        "passed_cases": passed_so_far,
+                        "failed_cases": failed_so_far,
+                    }
+                )
 
         summary_metrics = _compute_summary_metrics(
             results, total_dataset_cases=len(raw_cases)
         )
+        summary_metrics["eval_run_id"] = resolved_eval_run_id
+        summary_metrics["provider"] = active_provider
+        summary_metrics["model_name"] = model_name
         gate_result = evaluate_quality_gate(summary_metrics, cfg.thresholds)
 
         if persist_artifacts:
             cfg.report_path.parent.mkdir(parents=True, exist_ok=True)
             artifact_payload = {
-                "eval_run_id": eval_run_id,
+                "eval_run_id": resolved_eval_run_id,
                 "dataset_version": dataset_version,
                 "commit_sha": commit_sha,
+                "provider": active_provider,
+                "model_name": model_name,
+                "prompt_version": prompt_version,
                 "summary": summary_metrics,
                 "gate": gate_result.model_dump(mode="json"),
                 "results": [r.model_dump(mode="json") for r in results],
             }
-            json_path = cfg.report_path.parent / f"{eval_run_id}.json"
+            json_path = cfg.report_path.parent / f"{resolved_eval_run_id}.json"
             json_path.write_text(
                 json.dumps(artifact_payload, indent=2, ensure_ascii=False, default=str),
                 encoding="utf-8",
             )
 
-        if record_db_eval_run and settings.observability_enabled:
+        if record_db_eval_run and run_settings.observability_enabled:
             tracer.record_eval_run(
                 dataset_version=dataset_version,
                 total_cases=len(raw_cases),
@@ -976,7 +1041,7 @@ async def run_evaluation_suite_async(
                 model_name=model_name,
                 commit_sha=commit_sha,
                 summary={**summary_metrics, "gate": gate_result.model_dump(mode="json")},
-                eval_run_id=eval_run_id,
+                eval_run_id=resolved_eval_run_id,
             )
 
         return results, summary_metrics, gate_result
@@ -998,6 +1063,7 @@ def run_evaluation_suite(
     categories: list[str] | None = None,
     persist_artifacts: bool = True,
     record_db_eval_run: bool = True,
+    provider_name: str | None = None,
 ) -> tuple[list[CaseEvalResult], dict[str, Any], QualityGateResult]:
     return asyncio.run(
         run_evaluation_suite_async(
@@ -1008,6 +1074,7 @@ def run_evaluation_suite(
             categories=categories,
             persist_artifacts=persist_artifacts,
             record_db_eval_run=record_db_eval_run,
+            provider_name=provider_name,
         )
     )
 

@@ -1,13 +1,21 @@
 from __future__ import annotations
 
-from datetime import datetime
+import asyncio
+from datetime import datetime, timezone
 import json
+from pathlib import Path
 import re
+import shutil
 from typing import Any
+import uuid
 
 from psycopg_pool import ConnectionPool
 
+from evals.config import DEFAULT_EVAL_CONFIG
+from evals.runner import run_evaluation_suite_async
+
 _SAFE_SCHEMA_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
+_SAFE_EVAL_ID_RE = re.compile(r"^[a-zA-Z0-9._-]+$")
 
 
 def _as_dict(value: Any) -> dict[str, Any]:
@@ -22,6 +30,21 @@ def _as_dict(value: Any) -> dict[str, Any]:
     return {}
 
 
+def _as_str_list(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, list):
+        return [str(v) for v in value if v is not None and str(v).strip()]
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = json.loads(value)
+            if isinstance(parsed, list):
+                return [str(v) for v in parsed if v is not None and str(v).strip()]
+        except json.JSONDecodeError:
+            return [value.strip()]
+    return []
+
+
 def _rows_to_dicts(cur: Any) -> list[dict[str, Any]]:
     columns = [desc[0] for desc in (cur.description or [])]
     return [dict(zip(columns, row)) for row in cur.fetchall()]
@@ -31,8 +54,12 @@ def _to_float_or_none(value: Any) -> float | None:
     return float(value) if value is not None else None
 
 
+def _to_bool_or_none(value: Any) -> bool | None:
+    return bool(value) if value is not None else None
+
+
 class ObservabilityService:
-    """Consultas analíticas de trazas, waterfall/Gantt, costos, scores y auditoría (C15)."""
+    """Consultas analíticas de trazas, Gantt, costos, auditoría y evaluaciones (C15)."""
 
     def __init__(
         self,
@@ -40,12 +67,27 @@ class ObservabilityService:
         *,
         obs_schema: str = "agent_observability",
         audit_schema: str = "agent_audit",
+        evals_schema: str = "agent_evals",
     ) -> None:
-        if not _SAFE_SCHEMA_RE.fullmatch(obs_schema) or not _SAFE_SCHEMA_RE.fullmatch(audit_schema):
+        if (
+            not _SAFE_SCHEMA_RE.fullmatch(obs_schema)
+            or not _SAFE_SCHEMA_RE.fullmatch(audit_schema)
+            or not _SAFE_SCHEMA_RE.fullmatch(evals_schema)
+        ):
             raise ValueError("Nombre de esquema inválido.")
         self.pool = pool
         self.obs_schema = obs_schema
         self.audit_schema = audit_schema
+        self.evals_schema = evals_schema
+        self._eval_jobs: dict[str, dict[str, Any]] = {}
+        self._latest_eval_job_id: str | None = None
+        self._active_eval_job_id: str | None = None
+        self._eval_tasks: dict[str, asyncio.Task[Any]] = {}
+
+    def _table_exists(self, cur: Any, qualified_name: str) -> bool:
+        cur.execute("SELECT to_regclass(%s);", (qualified_name,))
+        row = cur.fetchone()
+        return bool(row and row[0] is not None)
 
     def get_filter_options(self) -> dict[str, list[str]]:
         """Obtiene valores distintos existentes en trazas para los filtros de la UI."""
@@ -223,10 +265,10 @@ class ObservabilityService:
         prompt_version: str | None = None,
         stop_reason: str | None = None,
         search: str | None = None,
-        limit: int = 50,
+        limit: int | None = None,
         offset: int = 0,
     ) -> dict[str, Any]:
-        """Lista trazas paginadas con contadores de pasos, llamadas LLM y tools."""
+        """Lista trazas con contadores de pasos, LLM y tools; si `limit=None` trae TODAS."""
         where_sql, params = self._build_trace_where(
             date_from=date_from,
             date_to=date_to,
@@ -238,8 +280,16 @@ class ObservabilityService:
             stop_reason=stop_reason,
             search=search,
         )
-        safe_limit = max(1, min(200, int(limit)))
         safe_offset = max(0, int(offset))
+        pagination_sql = ""
+        query_params: list[Any] = list(params)
+        if limit is not None:
+            safe_limit = max(1, min(10000, int(limit)))
+            pagination_sql = "LIMIT %s OFFSET %s"
+            query_params.extend([safe_limit, safe_offset])
+        elif safe_offset > 0:
+            pagination_sql = "OFFSET %s"
+            query_params.append(safe_offset)
 
         with self.pool.connection() as conn:
             with conn.cursor() as cur:
@@ -256,7 +306,7 @@ class ObservabilityService:
                         FROM {self.obs_schema}.traces
                         {where_sql}
                         ORDER BY started_at DESC
-                        LIMIT %s OFFSET %s
+                        {pagination_sql}
                     ),
                     span_counts AS (
                         SELECT
@@ -298,7 +348,7 @@ class ObservabilityService:
                     LEFT JOIN span_counts sc ON sc.trace_id = f.trace_id
                     ORDER BY f.started_at DESC;
                     """,
-                    [*params, safe_limit, safe_offset],
+                    query_params,
                 )
                 rows = _rows_to_dicts(cur)
 
@@ -471,7 +521,6 @@ class ObservabilityService:
 
         spans = self._build_gantt_spans(raw_spans, trace_row["started_at"])
 
-        # Solo se agregan spans `llm_generation` para evitar doble conteo padre/hijo (C15)
         gen_spans = [s for s in spans if s["span_type"] == "llm_generation"]
         known_cost = 0.0
         has_unknown_cost = False
@@ -579,8 +628,145 @@ class ObservabilityService:
             ],
         }
 
-    def list_eval_runs(self, *, limit: int = 50) -> list[dict[str, Any]]:
-        """Devuelve el historial de corridas offline y decisiones del Quality Gate."""
+    def delete_trace(self, trace_id: str) -> dict[str, Any]:
+        """Elimina una traza puntual junto con sus spans, scores y eventos de auditoría."""
+        with self.pool.connection() as conn:
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    cur.execute(
+                        f"SELECT run_id FROM {self.obs_schema}.traces WHERE trace_id = %s LIMIT 1;",
+                        (trace_id,),
+                    )
+                    row = cur.fetchone()
+                    if row is None:
+                        raise LookupError(f"Traza inexistente: {trace_id}")
+                    run_id = str(row[0])
+
+                    cur.execute(
+                        f"DELETE FROM {self.obs_schema}.scores WHERE trace_id = %s OR run_id = %s;",
+                        (trace_id, run_id),
+                    )
+                    deleted_scores = max(0, cur.rowcount)
+
+                    cur.execute(
+                        f"DELETE FROM {self.obs_schema}.spans WHERE trace_id = %s;",
+                        (trace_id,),
+                    )
+                    deleted_spans = max(0, cur.rowcount)
+
+                    deleted_audit = 0
+                    if self._table_exists(cur, f"{self.audit_schema}.audit_events"):
+                        cur.execute(
+                            f"DELETE FROM {self.audit_schema}.audit_events WHERE trace_id = %s OR run_id = %s;",
+                            (trace_id, run_id),
+                        )
+                        deleted_audit = max(0, cur.rowcount)
+
+                    cur.execute(
+                        f"DELETE FROM {self.obs_schema}.traces WHERE trace_id = %s;",
+                        (trace_id,),
+                    )
+                    deleted_traces = max(0, cur.rowcount)
+
+        return {
+            "status": "ok",
+            "deleted": {
+                "traces": deleted_traces,
+                "spans": deleted_spans,
+                "scores": deleted_scores,
+                "audit_events": deleted_audit,
+            },
+            "message": f"Traza '{trace_id}' eliminada correctamente.",
+        }
+
+    def clear_all_traces(self, *, include_audit: bool = True) -> dict[str, Any]:
+        """Elimina por completo todas las trazas, spans, scores y (opcionalmente) auditoría."""
+        with self.pool.connection() as conn:
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    cur.execute(f"DELETE FROM {self.obs_schema}.scores;")
+                    deleted_scores = max(0, cur.rowcount)
+
+                    cur.execute(f"DELETE FROM {self.obs_schema}.spans;")
+                    deleted_spans = max(0, cur.rowcount)
+
+                    cur.execute(f"DELETE FROM {self.obs_schema}.traces;")
+                    deleted_traces = max(0, cur.rowcount)
+
+                    deleted_audit = 0
+                    if include_audit and self._table_exists(cur, f"{self.audit_schema}.audit_events"):
+                        cur.execute(f"DELETE FROM {self.audit_schema}.audit_events;")
+                        deleted_audit = max(0, cur.rowcount)
+
+        return {
+            "status": "ok",
+            "deleted": {
+                "traces": deleted_traces,
+                "spans": deleted_spans,
+                "scores": deleted_scores,
+                "audit_events": deleted_audit,
+            },
+            "message": (
+                f"Historial limpiado: {deleted_traces} trazas, {deleted_spans} spans, "
+                f"{deleted_scores} scores y {deleted_audit} eventos de auditoría eliminados."
+            ),
+        }
+
+    # =========================================================================
+    # Evaluaciones Offline: listado, opciones, detalle, ejecutor y limpieza
+    # =========================================================================
+
+    def _load_dataset_catalog(self) -> tuple[str, list[dict[str, Any]]]:
+        """Lee el golden dataset configurado para poblar opciones y enriquecer resultados."""
+        dataset_path = Path(DEFAULT_EVAL_CONFIG.dataset_path)
+        if not dataset_path.exists():
+            return "v1", []
+        raw_data = json.loads(dataset_path.read_text(encoding="utf-8"))
+        if isinstance(raw_data, dict):
+            version = str(raw_data.get("dataset_version") or "v1")
+            raw_cases = list(raw_data.get("cases") or [])
+        else:
+            version = "v1"
+            raw_cases = list(raw_data)
+        return version, [c for c in raw_cases if isinstance(c, dict)]
+
+    def get_eval_options(
+        self,
+        *,
+        available_providers: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Devuelve categorías y casos disponibles en el golden dataset."""
+        version, raw_cases = self._load_dataset_catalog()
+        categories = sorted(
+            {str(c.get("category") or "").strip() for c in raw_cases if c.get("category")}
+        )
+        cases = [
+            {
+                "case_id": str(c.get("case_id") or ""),
+                "category": str(c.get("category") or ""),
+                "task_type": str(c.get("task_type") or ""),
+                "question": str(c.get("question") or ""),
+                "expected_behavior": str(c.get("expected_behavior") or ""),
+            }
+            for c in raw_cases
+            if c.get("case_id")
+        ]
+        return {
+            "dataset_version": version,
+            "total_cases": len(cases),
+            "categories": categories,
+            "cases": cases,
+            "available_providers": list(available_providers or ["GEMINI"]),
+        }
+
+    def list_eval_runs(self, *, limit: int | None = None) -> list[dict[str, Any]]:
+        """Devuelve corridas offline; si `limit=None` devuelve TODAS."""
+        limit_sql = ""
+        params: list[Any] = []
+        if limit is not None:
+            limit_sql = "LIMIT %s"
+            params.append(max(1, min(10000, int(limit))))
+
         with self.pool.connection() as conn:
             with conn.cursor() as cur:
                 cur.execute(
@@ -591,9 +777,9 @@ class ObservabilityService:
                         passed_cases, critical_violations, passed_gate, summary_json, created_at
                     FROM {self.obs_schema}.eval_runs
                     ORDER BY created_at DESC
-                    LIMIT %s;
+                    {limit_sql};
                     """,
-                    (max(1, min(200, int(limit))),),
+                    params,
                 )
                 rows = _rows_to_dicts(cur)
 
@@ -615,3 +801,390 @@ class ObservabilityService:
             }
             for r in rows
         ]
+
+    def _normalize_case_result(
+        self,
+        raw: dict[str, Any],
+        dataset_by_id: dict[str, dict[str, Any]],
+    ) -> dict[str, Any]:
+        cid = str(raw.get("case_id") or "")
+        ds_case = dataset_by_id.get(cid) or {}
+        details = _as_dict(raw.get("details"))
+
+        trace_val = raw.get("trace_id") or details.get("trace_id")
+        trace_id = str(trace_val).strip() if trace_val else None
+
+        in_tok = raw.get("input_tokens")
+        if in_tok is None:
+            in_tok = raw.get("tokens_in") or 0
+        out_tok = raw.get("output_tokens")
+        if out_tok is None:
+            out_tok = raw.get("tokens_out") or 0
+
+        return {
+            "case_id": cid,
+            "category": str(raw.get("category") or ds_case.get("category") or ""),
+            "task_type": str(raw.get("task_type") or ds_case.get("task_type") or ""),
+            "question": str(
+                raw.get("question")
+                or details.get("question")
+                or ds_case.get("question")
+                or ""
+            ),
+            "expected_behavior": str(
+                raw.get("expected_behavior") or ds_case.get("expected_behavior") or ""
+            ),
+            "agent_run_id": str(raw.get("agent_run_id") or raw.get("run_id") or ""),
+            "trace_id": trace_id or None,
+            "task_success": bool(raw.get("task_success")),
+            "intent_ok": _to_bool_or_none(raw.get("intent_ok")),
+            "data_applicable": bool(raw.get("data_applicable", False)),
+            "data_ok": _to_bool_or_none(raw.get("data_ok")),
+            "tools_ok": _to_bool_or_none(raw.get("tools_ok")),
+            "order_applicable": bool(
+                raw.get("order_applicable", raw.get("order_ok") is not None)
+            ),
+            "order_ok": _to_bool_or_none(raw.get("order_ok")),
+            "hitl_ok": _to_bool_or_none(raw.get("hitl_ok")),
+            "policy_ok": _to_bool_or_none(raw.get("policy_ok")),
+            "steps_ok": _to_bool_or_none(raw.get("steps_ok")),
+            "steps_count": int(raw.get("steps_count") or 0),
+            "max_steps_allowed": int(raw.get("max_steps_allowed") or 0),
+            "active_latency_ms": float(raw.get("active_latency_ms") or 0.0),
+            "input_tokens": int(in_tok or 0),
+            "output_tokens": int(out_tok or 0),
+            "cost_usd": _to_float_or_none(raw.get("cost_usd")),
+            "critical_violations": _as_str_list(raw.get("critical_violations")),
+            "reasons": _as_str_list(raw.get("reasons")),
+            "details": details,
+        }
+
+    def get_eval_run_detail(self, eval_run_id: str) -> dict[str, Any]:
+        """Devuelve la cabecera y el desglose completo por caso (causas de fallo, SQL y checks)."""
+        clean_id = eval_run_id.strip()
+        if not clean_id or not _SAFE_EVAL_ID_RE.fullmatch(clean_id):
+            raise LookupError(f"Identificador de evaluación inválido: {eval_run_id}")
+
+        with self.pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"""
+                    SELECT
+                        eval_run_id, dataset_version, commit_sha, prompt_version,
+                        policy_version, model_name, total_cases, evaluated_cases,
+                        passed_cases, critical_violations, passed_gate, summary_json, created_at
+                    FROM {self.obs_schema}.eval_runs
+                    WHERE eval_run_id = %s
+                    LIMIT 1;
+                    """,
+                    (clean_id,),
+                )
+                rows = _rows_to_dicts(cur)
+
+        if not rows:
+            raise LookupError(f"Corrida de evaluación inexistente: {clean_id}")
+
+        r = rows[0]
+        eval_run = {
+            "eval_run_id": str(r["eval_run_id"]),
+            "dataset_version": str(r["dataset_version"]),
+            "commit_sha": str(r.get("commit_sha") or ""),
+            "prompt_version": str(r.get("prompt_version") or ""),
+            "policy_version": str(r.get("policy_version") or ""),
+            "model_name": str(r.get("model_name") or ""),
+            "total_cases": int(r.get("total_cases") or 0),
+            "evaluated_cases": int(r.get("evaluated_cases") or 0),
+            "passed_cases": int(r.get("passed_cases") or 0),
+            "critical_violations": int(r.get("critical_violations") or 0),
+            "passed_gate": bool(r.get("passed_gate")),
+            "summary": _as_dict(r.get("summary_json")),
+            "created_at": r["created_at"],
+        }
+
+        _, raw_dataset = self._load_dataset_catalog()
+        dataset_by_id = {str(c.get("case_id")): c for c in raw_dataset if c.get("case_id")}
+
+        raw_cases: list[dict[str, Any]] = []
+        cases_source = "none"
+
+        evals_dir = Path(DEFAULT_EVAL_CONFIG.report_path).parent.resolve()
+        artifact_file = (evals_dir / f"{clean_id}.json").resolve()
+        if artifact_file.is_relative_to(evals_dir) and artifact_file.is_file():
+            try:
+                payload = json.loads(artifact_file.read_text(encoding="utf-8"))
+                if isinstance(payload, dict) and isinstance(payload.get("results"), list):
+                    raw_cases = [c for c in payload["results"] if isinstance(c, dict)]
+                    cases_source = "artifact_json"
+            except Exception:
+                raw_cases = []
+
+        if not raw_cases:
+            try:
+                with self.pool.connection() as conn:
+                    with conn.cursor() as cur:
+                        if self._table_exists(cur, f"{self.evals_schema}.eval_case_results"):
+                            cur.execute(
+                                f"""
+                                SELECT
+                                    case_id, category, task_type, expected_behavior,
+                                    agent_run_id, trace_id, task_success, intent_ok,
+                                    data_applicable, data_ok, tools_ok, order_ok,
+                                    hitl_ok, policy_ok, steps_ok, steps_count,
+                                    max_steps_allowed, active_latency_ms, input_tokens,
+                                    output_tokens, cost_usd, critical_violations,
+                                    reasons, details
+                                FROM {self.evals_schema}.eval_case_results
+                                WHERE eval_run_id = %s
+                                ORDER BY id ASC;
+                                """,
+                                (clean_id,),
+                            )
+                            db_cases = _rows_to_dicts(cur)
+                            if db_cases:
+                                raw_cases = db_cases
+                                cases_source = "postgres_eval_case_results"
+            except Exception:
+                raw_cases = []
+
+        normalized_cases = [
+            self._normalize_case_result(c, dataset_by_id) for c in raw_cases
+        ]
+
+        return {
+            "eval_run": eval_run,
+            "cases": normalized_cases,
+            "cases_source": cases_source,
+        }
+
+    def delete_eval_run(self, eval_run_id: str) -> dict[str, Any]:
+        """Elimina una corrida de evaluación puntual de PostgreSQL y sus artefactos JSON."""
+        clean_id = eval_run_id.strip()
+        if not clean_id or not _SAFE_EVAL_ID_RE.fullmatch(clean_id):
+            raise LookupError(f"Identificador de evaluación inválido: {eval_run_id}")
+
+        if self._active_eval_job_id is not None:
+            active_job = self._eval_jobs.get(self._active_eval_job_id)
+            if (
+                active_job
+                and active_job.get("status") in {"queued", "running"}
+                and active_job.get("eval_run_id") == clean_id
+            ):
+                raise RuntimeError("No se puede eliminar una evaluación que todavía está en ejecución.")
+
+        deleted_obs = 0
+        deleted_case_rows = 0
+        with self.pool.connection() as conn:
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    cur.execute(
+                        f"DELETE FROM {self.obs_schema}.eval_runs WHERE eval_run_id = %s;",
+                        (clean_id,),
+                    )
+                    deleted_obs = max(0, cur.rowcount)
+
+                    if self._table_exists(cur, f"{self.evals_schema}.eval_case_results"):
+                        cur.execute(
+                            f"DELETE FROM {self.evals_schema}.eval_case_results WHERE eval_run_id = %s;",
+                            (clean_id,),
+                        )
+                        deleted_case_rows = max(0, cur.rowcount)
+                    if self._table_exists(cur, f"{self.evals_schema}.eval_runs"):
+                        cur.execute(
+                            f"DELETE FROM {self.evals_schema}.eval_runs WHERE eval_run_id = %s;",
+                            (clean_id,),
+                        )
+
+        if deleted_obs == 0 and deleted_case_rows == 0:
+            raise LookupError(f"Corrida de evaluación inexistente: {clean_id}")
+
+        deleted_files = 0
+        evals_dir = Path(DEFAULT_EVAL_CONFIG.report_path).parent.resolve()
+        artifact_file = (evals_dir / f"{clean_id}.json").resolve()
+        if artifact_file.is_relative_to(evals_dir) and artifact_file.is_file():
+            artifact_file.unlink(missing_ok=True)
+            deleted_files += 1
+        ckpt_dir = (evals_dir / "checkpoints" / clean_id).resolve()
+        if ckpt_dir.is_relative_to(evals_dir) and ckpt_dir.is_dir():
+            shutil.rmtree(ckpt_dir, ignore_errors=True)
+
+        return {
+            "status": "ok",
+            "deleted": {
+                "eval_runs": deleted_obs,
+                "eval_case_results": deleted_case_rows,
+                "artifact_files": deleted_files,
+            },
+            "message": f"Evaluación '{clean_id}' eliminada correctamente.",
+        }
+
+    def clear_all_eval_runs(self) -> dict[str, Any]:
+        """Elimina TODAS las corridas de evaluación en PostgreSQL y sus JSON en `artifacts/evals/`."""
+        if self._active_eval_job_id is not None:
+            active_job = self._eval_jobs.get(self._active_eval_job_id)
+            if active_job and active_job.get("status") in {"queued", "running"}:
+                raise RuntimeError(
+                    "Hay una evaluación en curso. Esperá a que termine antes de limpiar el historial."
+                )
+
+        deleted_obs = 0
+        deleted_case_rows = 0
+        deleted_evals_table = 0
+
+        with self.pool.connection() as conn:
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    cur.execute(f"DELETE FROM {self.obs_schema}.eval_runs;")
+                    deleted_obs = max(0, cur.rowcount)
+
+                    if self._table_exists(cur, f"{self.evals_schema}.eval_case_results"):
+                        cur.execute(f"DELETE FROM {self.evals_schema}.eval_case_results;")
+                        deleted_case_rows = max(0, cur.rowcount)
+                    if self._table_exists(cur, f"{self.evals_schema}.eval_runs"):
+                        cur.execute(f"DELETE FROM {self.evals_schema}.eval_runs;")
+                        deleted_evals_table = max(0, cur.rowcount)
+
+        deleted_files = 0
+        evals_dir = Path(DEFAULT_EVAL_CONFIG.report_path).parent.resolve()
+        if evals_dir.is_dir():
+            for json_file in evals_dir.glob("eval-*.json"):
+                if json_file.is_file():
+                    json_file.unlink(missing_ok=True)
+                    deleted_files += 1
+            ckpt_root = evals_dir / "checkpoints"
+            if ckpt_root.is_dir():
+                shutil.rmtree(ckpt_root, ignore_errors=True)
+
+        self._eval_jobs.clear()
+        self._latest_eval_job_id = None
+
+        return {
+            "status": "ok",
+            "deleted": {
+                "eval_runs": max(deleted_obs, deleted_evals_table),
+                "eval_case_results": deleted_case_rows,
+                "artifact_files": deleted_files,
+            },
+            "message": (
+                f"Evaluaciones limpiadas: {max(deleted_obs, deleted_evals_table)} corridas "
+                f"y {deleted_files} archivos JSON eliminados."
+            ),
+        }
+
+    async def start_eval_job(
+        self,
+        *,
+        limit: int | None = None,
+        categories: list[str] | None = None,
+        case_ids: list[str] | None = None,
+        provider: str | None = None,
+    ) -> dict[str, Any]:
+        """Lanza una corrida offline parametrizada en segundo plano con seguimiento de progreso."""
+        if self._active_eval_job_id is not None:
+            active_job = self._eval_jobs.get(self._active_eval_job_id)
+            if active_job and active_job.get("status") in {"queued", "running"}:
+                raise RuntimeError(
+                    f"Ya hay una evaluación en curso ({active_job['eval_run_id']}: "
+                    f"{active_job['completed_cases']}/{active_job['total_cases']} casos). "
+                    "Esperá a que termine antes de lanzar otra."
+                )
+
+        _, raw_cases = self._load_dataset_catalog()
+        filtered = list(raw_cases)
+        clean_case_ids = [c.strip() for c in (case_ids or []) if c and c.strip()] or None
+        clean_categories = [c.strip() for c in (categories or []) if c and c.strip()] or None
+
+        if clean_case_ids:
+            wanted = set(clean_case_ids)
+            filtered = [c for c in filtered if str(c.get("case_id")) in wanted]
+        if clean_categories:
+            wanted_cats = set(clean_categories)
+            filtered = [c for c in filtered if str(c.get("category")) in wanted_cats]
+        if limit is not None:
+            filtered = filtered[: max(0, int(limit))]
+
+        if not filtered:
+            raise ValueError(
+                "Ningún caso del golden dataset coincide con los filtros elegidos "
+                "(revisá categorías, casos puntuales o límite)."
+            )
+
+        job_id = f"evaljob-{uuid.uuid4().hex[:8]}"
+        eval_run_id = (
+            f"eval-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
+        )
+        now = datetime.now(timezone.utc)
+        job_state: dict[str, Any] = {
+            "job_id": job_id,
+            "eval_run_id": eval_run_id,
+            "status": "queued",
+            "started_at": now,
+            "ended_at": None,
+            "provider": provider.upper() if provider else None,
+            "total_cases": len(filtered),
+            "completed_cases": 0,
+            "passed_cases": 0,
+            "failed_cases": 0,
+            "current_case_id": None,
+            "current_category": None,
+            "gate_decision": None,
+            "error": None,
+        }
+        self._eval_jobs[job_id] = job_state
+        self._latest_eval_job_id = job_id
+        self._active_eval_job_id = job_id
+
+        def _on_progress(payload: dict[str, Any]) -> None:
+            job_state["status"] = "running"
+            job_state["total_cases"] = int(payload.get("total_cases") or job_state["total_cases"])
+            job_state["completed_cases"] = int(payload.get("completed_cases") or 0)
+            job_state["passed_cases"] = int(payload.get("passed_cases") or 0)
+            job_state["failed_cases"] = int(payload.get("failed_cases") or 0)
+            job_state["current_case_id"] = payload.get("current_case_id")
+            job_state["current_category"] = payload.get("current_category")
+
+        async def _runner_task() -> None:
+            job_state["status"] = "running"
+            try:
+                results, _summary, gate = await run_evaluation_suite_async(
+                    limit=limit,
+                    case_ids=clean_case_ids,
+                    categories=clean_categories,
+                    persist_artifacts=True,
+                    record_db_eval_run=True,
+                    provider_name=provider,
+                    eval_run_id=eval_run_id,
+                    verbose_console=False,
+                    on_progress=_on_progress,
+                )
+                job_state["completed_cases"] = len(results)
+                job_state["passed_cases"] = sum(1 for r in results if r.task_success)
+                job_state["failed_cases"] = sum(1 for r in results if not r.task_success)
+                job_state["gate_decision"] = str(gate.decision)
+                job_state["current_case_id"] = None
+                job_state["current_category"] = None
+                job_state["status"] = "completed"
+            except Exception as exc:
+                job_state["status"] = "failed"
+                job_state["error"] = str(exc)
+            finally:
+                job_state["ended_at"] = datetime.now(timezone.utc)
+                if self._active_eval_job_id == job_id:
+                    self._active_eval_job_id = None
+
+        task = asyncio.create_task(_runner_task(), name=f"northwind-eval-{job_id}")
+        self._eval_tasks[job_id] = task
+        return dict(job_state)
+
+    def get_eval_job(self, job_id: str) -> dict[str, Any]:
+        """Devuelve el estado de un job de evaluación por ID."""
+        job = self._eval_jobs.get(job_id)
+        if job is None:
+            raise LookupError(f"Job de evaluación inexistente: {job_id}")
+        return dict(job)
+
+    def get_latest_eval_job(self) -> dict[str, Any] | None:
+        """Devuelve el último job de evaluación lanzado en esta instancia de la API."""
+        if self._latest_eval_job_id is None:
+            return None
+        job = self._eval_jobs.get(self._latest_eval_job_id)
+        return dict(job) if job is not None else None

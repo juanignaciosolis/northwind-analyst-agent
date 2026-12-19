@@ -1,0 +1,29 @@
+# Entornos virtuales y Git
+env/
+.venv/
+venv/
+.git/
+.gitignore
+
+# Secretos locales (se inyectan por env_file en runtime)
+.env
+.env.*
+
+# Cachés Python y tests
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Artefactos generados en ejecución (se montan por volumen)
+src/agent/artifacts/*.html
+src/agent/artifacts/*.xlsx
+artifacts/evals/checkpoints/
+
+# IDE y OS
+.vscode/
+.idea/
+.DS_Store
+*.log

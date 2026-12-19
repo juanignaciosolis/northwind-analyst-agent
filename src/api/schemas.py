@@ -17,10 +17,11 @@ JobStatus = Literal[
     "rejected",
     "failed",
 ]
+EvalJobStatus = Literal["queued", "running", "completed", "failed"]
 
 
 # =============================================================================
-# Health
+# Health & Common
 # =============================================================================
 
 
@@ -29,6 +30,14 @@ class HealthResponse(BaseModel):
 
     status: str
     checks: dict[str, Any] = Field(default_factory=dict)
+
+
+class CleanupResponse(BaseModel):
+    """Resultado de una operación de limpieza de historial o registros."""
+
+    status: str = "ok"
+    deleted: dict[str, int] = Field(default_factory=dict)
+    message: str = ""
 
 
 # =============================================================================
@@ -74,7 +83,7 @@ class MeResponse(BaseModel):
 
 
 # =============================================================================
-# Threads & Messages
+# Threads, Messages & Artifacts
 # =============================================================================
 
 
@@ -106,13 +115,6 @@ class ThreadSummary(BaseModel):
     updated_at: datetime
 
 
-class MessageOut(BaseModel):
-    """Mensaje individual dentro de un hilo."""
-
-    role: Literal["user", "assistant"]
-    content: str
-
-
 class ArtifactSummary(BaseModel):
     """Metadata de un gráfico, reporte HTML o Excel persistido."""
 
@@ -125,6 +127,16 @@ class ArtifactSummary(BaseModel):
     file_name: str
     metadata: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime
+
+
+class MessageOut(BaseModel):
+    """Mensaje individual dentro de un hilo con sus artefactos anclados."""
+
+    message_id: int | None = None
+    role: Literal["user", "assistant"]
+    content: str
+    created_at: datetime | None = None
+    artifacts: list[ArtifactSummary] = Field(default_factory=list)
 
 
 class ExcelPreview(BaseModel):
@@ -161,7 +173,7 @@ class RunSnapshotResponse(BaseModel):
 
 
 class ThreadDetailResponse(BaseModel):
-    """Estado completo de un hilo: cabecera, mensajes, artefactos y HITL pendiente."""
+    """Estado completo de un hilo: cabecera, mensajes con artefactos anclados y HITL pendiente."""
 
     thread: ThreadSummary
     messages: list[MessageOut] = Field(default_factory=list)
@@ -286,7 +298,7 @@ class TraceListItem(BaseModel):
 
 
 class TraceListResponse(BaseModel):
-    """Listado paginado de trazas con total."""
+    """Listado de trazas con total."""
 
     total: int
     items: list[TraceListItem] = Field(default_factory=list)
@@ -391,3 +403,90 @@ class EvalRunOut(BaseModel):
     passed_gate: bool
     summary: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime
+
+
+class EvalCaseOptionOut(BaseModel):
+    """Caso disponible en el golden dataset para parametrizar evaluaciones desde la UI."""
+
+    case_id: str
+    category: str
+    task_type: str = ""
+    question: str = ""
+    expected_behavior: str = ""
+
+
+class EvalOptionsResponse(BaseModel):
+    """Catálogo de parámetros disponibles para lanzar evaluaciones offline."""
+
+    dataset_version: str
+    total_cases: int
+    categories: list[str] = Field(default_factory=list)
+    cases: list[EvalCaseOptionOut] = Field(default_factory=list)
+    available_providers: list[ProviderChoice] = Field(default_factory=list)
+
+
+class EvalCaseResultOut(BaseModel):
+    """Resultado individual de un caso de evaluación con causas exactas de fallo."""
+
+    case_id: str
+    category: str = ""
+    task_type: str = ""
+    question: str = ""
+    expected_behavior: str = ""
+    agent_run_id: str = ""
+    trace_id: str | None = None
+    task_success: bool
+    intent_ok: bool | None = None
+    data_applicable: bool = False
+    data_ok: bool | None = None
+    tools_ok: bool | None = None
+    order_applicable: bool = False
+    order_ok: bool | None = None
+    hitl_ok: bool | None = None
+    policy_ok: bool | None = None
+    steps_ok: bool | None = None
+    steps_count: int = 0
+    max_steps_allowed: int = 0
+    active_latency_ms: float = 0.0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cost_usd: float | None = None
+    critical_violations: list[str] = Field(default_factory=list)
+    reasons: list[str] = Field(default_factory=list)
+    details: dict[str, Any] = Field(default_factory=dict)
+
+
+class EvalRunDetailResponse(BaseModel):
+    """Detalle completo de una corrida de evaluación incluyendo todos sus casos."""
+
+    eval_run: EvalRunOut
+    cases: list[EvalCaseResultOut] = Field(default_factory=list)
+    cases_source: str = "none"
+
+
+class StartEvalRunRequest(BaseModel):
+    """Parámetros para lanzar una corrida de evaluación desde el panel Admin."""
+
+    limit: int | None = Field(default=None, ge=1, le=500)
+    categories: list[str] | None = None
+    case_ids: list[str] | None = None
+    provider: ProviderChoice | None = None
+
+
+class EvalJobStatusResponse(BaseModel):
+    """Estado en vivo de una corrida de evaluación lanzada en segundo plano."""
+
+    job_id: str
+    eval_run_id: str
+    status: EvalJobStatus
+    started_at: datetime
+    ended_at: datetime | None = None
+    provider: str | None = None
+    total_cases: int = 0
+    completed_cases: int = 0
+    passed_cases: int = 0
+    failed_cases: int = 0
+    current_case_id: str | None = None
+    current_category: str | None = None
+    gate_decision: str | None = None
+    error: str | None = None
