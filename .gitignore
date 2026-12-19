@@ -19,17 +19,17 @@ dist/
 build/
 .eggs/
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
 
 # Jupyter
 .ipynb_checkpoints/
 *.ipynb_checkpoints
 
-# IDEs
+# IDEs y OS
 .vscode/settings.json
 .idea/
 *.swp
-
-# Sistema operativo
 .DS_Store
 Thumbs.db
 
@@ -37,33 +37,17 @@ Thumbs.db
 logs/
 *.log
 
-# Docker
+# Datos locales de Docker
 northwind/
 
-# Artefactos generados en runtime
-artifacts/*.json
-artifacts/evals/checkpoints/
+# Artefactos generados en runtime (gráficos, Excel, reportes y checkpoints de evals)
+artifacts/**
+!artifacts/.gitkeep
 src/agent/artifacts/*.html
 src/agent/artifacts/*.json
 src/agent/artifacts/*.xlsx
 src/agent/artifacts/*.md
+src/agent/artifacts/conversation_history/
 
-# Memoria local legacy
-conversation_history/
-.conversation_history/
-
-# Todo lo generado dentro de artifacts
-artifacts/**
-!artifacts/.gitkeep
-
-# Respaldo por si hay JSON en otras rutas
-**/evals/**/*.json
-**/checkpoints/**/*.json
-**/memory/**/*.json
-**/audit/**/*.json
-**/auditoria/**/*.json
-**/reports/**/*.json
-**/reportes/**/*.json
-**/charts/**/*.json
-**/visualizations/**/*.json
-**/data/**/*.json
+# Proteger explícitamente el golden dataset de evaluación
+!evals/datasets/*.jsonsrc/agent/artifacts/conversation_history/

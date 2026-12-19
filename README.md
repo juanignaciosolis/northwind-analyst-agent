@@ -1,193 +1,251 @@
 # Northwind Analyst Agent
 
-**Northwind Analyst Agent** is an enterprise-grade AI agent specialized in data analytics (*Text-to-SQL*) and modular software engineering. This system acts as an intelligent bridge between business users and a large database, removing the complexity of technical queries by accurately translating natural language into optimized SQL code executable on **PostgreSQL 17**.
+Agente analítico de Inteligencia Artificial que responde preguntas de negocio en lenguaje natural sobre el Data Warehouse de Northwind (**PostgreSQL 17**), genera **gráficos interactivos**, exporta **planillas Excel (`.xlsx`)** y compila **reportes ejecutivos HTML**, con memoria persistente, control humano (**HITL**) y observabilidad completa.
+
+> **Trabajo Final Integrador (TFI)** — Certificación Profesional en **AI Agent Developer** · ITBA Educación Ejecutiva (Cohorte 2026).
 
 ---
 
-### 📌 Project Status & Academic Context
-*This repository serves as the **Final Capstone Project** for completing the **AI Agentic Developer Professional Certification** at **ITBA (Instituto Tecnológico de Buenos Aires)**. Currently under **active development**, the project acts as a hands-on platform to build complex orchestration architectures, model financial governance, advanced telemetry, and modern analytical design patterns.*
+## 1. Integrantes
+
+* **Juan Ignacio Pedro Solis** — [@juanignaciosolis](https://github.com/juanignaciosolis)
 
 ---
 
-## 🎯 Engineering Approach
-*This repository is not a simple automation script or a basic API wrapper. It is built from scratch following clean architecture standards and software design patterns to demonstrate the key skills of a Senior **AI Agentic Developer**.*
+## 2. Problema
 
-* **Production-Ready Design:** Clear separation of concerns. Language model clients, database logic, cost telemetry, and visualization interfaces interact in a decoupled way using abstractions and dependency injection.
-* **Observability & Governance (FinOps):** Built-in cost tracking and full visibility into the agent's execution loop. No model call happens blindly: every input, output, and reasoning token is tracked, priced, and controlled under strict budget limits.
-* **Resilience & Fault Tolerance:** Fine-grained error handling to catch AI syntax errors proactively, laying the engineering foundation for autonomous self-healing loops.
-* **Infrastructure Portability:** No local environment dependencies. The entire database, schema, and app environment are fully containerized and automated using Docker.
+Responder consultas comerciales ad-hoc (ventas, rentabilidad, rankings, estacionalidad o logística) suele depender de equipos de BI para escribir SQL y armar reportes. Los prototipos básicos de *Text-to-SQL* fallan en producción porque alucinan tablas o KPIs, pueden ejecutar consultas costosas o inseguras sin supervisión, pierden preferencias del usuario entre chats y operan sin trazabilidad ni evaluación repetible.
 
 ---
 
-### Key System Capabilities
-* **On-Demand Business Analytics:** Allows managers and analysts to query commercial KPIs (profit margins, top products, seasonality, regional metrics) without needing traditional BI support.
-* **Multi-Model Flexibility:** Switch dynamically between **Google Gemini** (using its unified SDK and reasoning tokens tracking) and **OpenAI** via environment variables.
-* **Real-Time Budget Control:** Blocks model execution and prevents unwanted API costs if cumulative token usage reaches the assigned budget limit (`BUDGET`).
-* **Executive Reporting:** Automatically compiles analytical tables and cost histories using Pandas, and generates visual area charts (`.png`) for management reporting.
+## 3. Usuario / destinatario
+
+* **Analistas y gerentes comerciales (rol `user`):** consultan métricas en lenguaje natural desde PC o celular, descargan gráficos/Excel/reportes, guardan preferencias recurrentes y aprueban o editan consultas pesadas (HITL).
+* **Administradores / AI Engineers (rol `admin`):** además del chat, acceden al tablero de **Monitoreo y Observabilidad** para inspeccionar trazas en Gantt, costos en USD, auditoría HITL y correr evaluaciones offline.
 
 ---
 
-## 📊 Analytical Data Mart Architecture (Northwind OLAP)
+## 4. Descripción del sistema
 
-Unlike the traditional Northwind schema designed for daily transactions (OLTP), this agent operates over an optimized **Data Mart / Data Warehouse (OLAP)**. The relational schema defined in `system_prompt.txt` uses a multidimensional design built for Business Intelligence and high-performance aggregate queries:
+**Northwind Analyst Agent** es una aplicación full-stack en Python (**FastAPI + Streamlit + PostgreSQL 17**) diseñada como un **agente único robusto** que decide dinámicamente qué pasos ejecutar:
 
-### 1. Geographic Hierarchy (Snowflake Schema)
-The Data Mart normalizes location data to enable detailed regional analysis:
-* **`Continent`:** Root entity classifying business continents.
-* **`Country`:** Stores key macroeconomic data like population, capitals, and standardized codes linked to their continent.
-* **`State`:** Models state/province subdivisions, including capital cities and regional market groups (`RegionName`).
-* **`City`:** Final granularity level where customer and distribution data connect.
-
-### 2. Supply & Commercial Catalog Dimension
-* **`Supplier`:** Comprehensive supplier records mapped directly to the geographic hierarchy (`CityKey`).
-* **`Product`:** Central inventory entity. Includes flags like `Discontinued`, stored as a `bit` data type ('0' = Active, '1' = Discontinued), forcing the agent to handle exact binary filtering.
-
-### 3. Technical Constraints & SQL Rules
-The system prompt (`system_prompt.txt`) equips the agent with strict PostgreSQL rules:
-* **Precise Monetary Handling:** Financial columns use PostgreSQL's native `money` type. The agent is strictly instructed to explicitly cast these fields to `DECIMAL/FLOAT` before applying aggregate calculations to prevent runtime type errors.
-* **Resilient Case-Insensitive Filtering:** Mandatory use of `ILIKE` to handle case variations and accents in user text queries.
+* **Capacidad agéntica (10 tools con Pydantic V2):** decide en cada turno si responder directo, consultar memoria, cargar una skill, ejecutar SQL, resumir un DataFrame o generar un entregable.
+* **2 Skills reutilizables (Progressive Disclosure):** carga instrucciones y referencias técnicas bajo demanda (`northwind-dw-queryng` para SQL/KPIs/gráficos/Excel y `northwind-dw-reporting` para reportes ejecutivos HTML con plantilla y logo).
+* **Estado y Memoria en 3 niveles:**
+  * *Working Memory:* DataFrames en RAM aislados por sesión (`ds_*`) para no inflar el contexto del LLM.
+  * *Conversational Memory:* historial persistido en PostgreSQL con compactación automática.
+  * *Persistent Memory:* preferencias y reglas de negocio guardadas por usuario entre conversaciones (`session_id = ''`).
+* **Human-in-the-Loop (HITL):** antes de ejecutar SQL, el Policy Gate inspecciona `EXPLAIN (FORMAT JSON)`. Si supera umbrales (`> 500` filas estimadas, `> 2000 ms` o timeout `> 5 s`), pausa la ejecución en PostgreSQL para que el usuario **apruebe, edite la SQL o rechace**.
+* **Entregables integrados:** gráficos Plotly interactivos, archivos Excel y reportes ejecutivos HTML anclados a cada respuesta, con descarga y botón **⛶ Pantalla completa** optimizado para celular.
+* **Observabilidad y Evaluaciones:** trazas jerárquicas con Gantt paso a paso, latencia activa vs. espera HITL, tokens, costos en USD, auditoría inmutable y evaluador offline con **Quality Gates**.
 
 ---
 
-## 🚀 Main Technical Features
+## 5. Arquitectura
 
-### 1. Multi-Provider Factory (Decoupled Architecture)
-Implementation of the Factory design pattern via the `LLMCliente` abstraction. Model selection is dynamic and injected at runtime:
-* **`GeminiClient`:** Built with the `google-genai` SDK. Automatically captures reasoning token telemetry (`thoughts_token_count`) to track computational effort from reasoning models.
-* **`OpenAIClient`:** Built using the official `openai` SDK, configured with the `developer` role to enforce SQL generation directives.
+```mermaid
+flowchart TB
+    UI["Streamlit Web UI (:8501)<br/>PC y Móvil"] <-->|HTTP / SSE + JWT| API["FastAPI (:8000)<br/>Auth RBAC · RunQueueManager · Evals"]
+    CLI["CLI Rich<br/>(python -m src.cli.chat)"] --> LOOP
 
-### 2. Self-Managed Docker Infrastructure
-The deployment workflow is fully automated with **Docker Compose**:
-* **`postgres_db`:** Isolated PostgreSQL 17 container with persistent named volumes.
-* **`db_initializer` (Ephemeral Container):** Python module that waits for PostgreSQL to be healthy (`service_healthy`), populates the database schema and data from `northwind.sql`, and shuts down cleanly to save system resources.
+    API --> LOOP["Agent Loop (run_agent)<br/>Context Builder + Multi-LLM (Gemini / OpenAI)"]
+    LOOP --> TOOLS["ToolRegistry (10 Tools Pydantic V2)<br/>SQL · Summarize · Plotly · Excel · HTML · Skills · Memory"]
+    TOOLS --> SKILLS["Skills (Progressive Disclosure)<br/>queryng · reporting"]
+    TOOLS --> POLICY["Policy Gate & SQL Read-Only<br/>(EXPLAIN Cost Check)"]
 
-### 3. Resilient Data Pipeline
-The `src/utils/database.py` script wraps execution with exception handling using `psycopg2`:
-* **`OperationalError` / `DataError`:** Catch network, credential, or data type mismatch issues.
-* **`ProgrammingError`:** Specifically catches SQL syntax or column/table typos caused by LLM hallucinations, serving as telemetry hooks for self-healing loops.
-* **SQL Sanitizer (`clean_sql_query`):** Strips Markdown formatting (` ```sql `), normalizes spaces, and flattens line breaks to send clean, executable SQL to the database.
+    POLICY -->|Dentro de umbral| PGRO[("PostgreSQL 17 (RO)<br/>schema: northwind")]
+    POLICY -->|Excede umbral| HITL["HITL Checkpoints<br/>(Aprobar / Editar / Rechazar)"]
+    HITL <--> PGRW[("PostgreSQL 17 (RW)<br/>app · memory · observability · audit · evals")]
+    LOOP -->|Trazas, Spans, Costos, Memoria| PGRW
+    TOOLS --> FS["Artefactos locales<br/>(HTML · XLSX · Evals JSON)"]
+```
 
-### 4. Advanced Telemetry & FinOps Module (Tokenomics)
-Financial and token metrics are handled transparently using an aspect-oriented design pattern with the `@auditar_tokenomics` decorator:
-* **Cost Auditing:** Records microsecond timestamps, latency, token breakdowns, and estimated USD costs in `artifacts/tokenomics_history.json`.
-* **Data Visualization:** Automatically plots cumulative spending vs. budget (`artifacts/costo_acumulado.png`) using Pandas and Matplotlib.
-* **Executive Summary:** Generates Markdown tables (`.to_markdown()`) summarizing execution history.
-
-### 5. Production-Grade Rich Logging
-Unified logging system in `src/utils/logger.py`:
-* Replaces basic prints with `RichHandler` to provide live SQL syntax highlighting in terminal and rich error tracebacks.
-* Dual logging: clean `INFO` logs on the console and detailed `DEBUG` traces saved in `logs/app.log`.
+### Catálogo de 10 Tools
+* **Datos:** `execute_query_tool`, `summarize_dataframe_tool`
+* **Entregables:** `create_plotly_chart_tool`, `export_excel_tool`, `generate_html_report_tool`
+* **Skills:** `load_skill_instructions_tool`, `load_skill_reference_tool`
+* **Memoria:** `recall_memory_tool`, `save_memory_tool`, `supersede_memory_tool`
 
 ---
 
-## 📂 Repository File Structure
+## 6. Decisiones técnicas
 
-```text
-├── artifacts/                           # Reports, telemetry, and visual output
-│   ├── costo_acumulado.png             # Spending trend vs. budget chart
-│   ├── REPORTE_TOKENOMICS.md           # Executive report in Markdown
-│   └── tokenomics_history.json         # History of token usage, latency, and costs
-├── logs/
-│   └── app.log                          # Detailed system logs (DEBUG level)
-├── src/                                 # Application source code
-│   ├── __init__.py
-│   ├── core/                            # AI logic and agent orchestrator
-│   │   ├── __init__.py
-│   │   └── llm/                         # LLM client abstractions and factory
-│   │       ├── __init__.py              # Dynamic router: get_llm_client()
-│   │       ├── base.py                  # Interfaces and base data structures
-│   │       ├── gemini.py                # Google Gemini client implementation
-│   │       └── openai.py                # OpenAI client implementation
-│   └── utils/                           # Shared utility modules
-│       ├── __init__.py
-│       ├── database.py                  # Database connection and query execution
-│       ├── decorators.py                # Tokenomics and retry decorators
-│       ├── errors.py                    # Custom exception hierarchy
-│       ├── logger.py                    # Rich logging configuration
-│       ├── tokenomics.py                # Telemetry, reporting, and cost calculations
-│       └── validators.py                # Input validation functions
-├── .example.env                         # Environment variables template
-├── database_init.py                     # Standalone database setup script for Docker
-├── docker-compose.yml                   # Docker orchestration config
-├── main.py                              # Main application orchestrator
-└── system_prompt.txt                    # System prompt with Data Mart context
+* **Agente único robusto vs. Multiagente:** se eligió un agente único porque todas las tareas comparten el mismo dominio (Northwind DW) y estado en memoria (`ds_*`, `chart_*`). La especialización se resuelve de forma más simple, rápida y mantenible mediante **Skills** y un registro tipado de tools.
+* **No-RAG (Skills con Progressive Disclosure):** el conocimiento del Data Warehouse (esquema estrella, fórmulas de KPIs y guía de gráficos) es estructurado y acotado (~20 KB). Cargarlo por niveles evita errores de *chunking* o joins incompletos que suele introducir RAG sobre esquemas SQL pequeños.
+* **LLM multi-proveedor:** `gemini-3.1-flash-lite` por defecto por su baja latencia y bajo costo en bucles multi-paso, con soporte nativo para cambiar a **OpenAI** (`gpt-4o-mini`) o `FAKE` sin tocar código.
+* **Seguridad en PostgreSQL (RO / RW):** las consultas del agente corren siempre con el usuario `northwind_readonly` (solo `SELECT` sobre `northwind`), aislado de los esquemas internos (`agent_*`) y validado estáticamente con `sqlparse`.
+* **HITL basado en `EXPLAIN`:** evita interrumpir consultas livianas y pausa únicamente consultas realmente pesadas, exigiendo versión + `args_hash` y reautorización en el Policy Gate tras cada edición.
 
 ---
 
-## ⚙️ Environment Setup (.env)
+## 7. Instalación
 
-Configure your .env file in the project root using .example.env as a reference:
+### Requisitos
+* **Docker** y **Docker Compose** (v2+)
+* API Key de **Google Gemini** (`GEMINI_API_KEY`) o **OpenAI** (`OPENAI_API_KEY`)
+
+### Pasos
+
+```bash
+# 1. Clonar el repositorio
+git clone [https://github.com/juanignaciosolis/northwind-analyst-agent.git](https://github.com/juanignaciosolis/northwind-analyst-agent.git)
+cd northwind-analyst-agent
+
+# 2. Crear carpetas de volúmenes locales
+mkdir -p src/agent/artifacts artifacts/evals
+
+# 3. Copiar plantilla de variables de entorno
+cp .env.example .env
+```
+
+---
+
+## 8. Configuración
+
+Editá `.env` (creado desde `.env.example`, sin secretos versionados) y completá al menos:
 
 ```ini
-# Cognitive Engine Selection
-LLM_PROVIDER=GEMINI                      # Valid options: GEMINI | OPENAI
-GEMINI_API_KEY=your_api_key_here
-GEMINI_MODEL=gemini-2.5-flash-thinking-exp 
-OPENAI_API_KEY=your_api_key_here
-OPENAI_MODEL=gpt-4o
+DEFAULT_PROVIDER=GEMINI
+GEMINI_API_KEY=tu_api_key_aqui
+GEMINI_DEFAULT_MODEL=gemini-3.1-flash-lite
 
-# Database & Relational Infrastructure
-DB_USER=postgres
-DB_PASSWORD=my_secret_password
-DB_NAME=northwind_dw
+DB_HOST=localhost
 DB_PORT=5432
-DB_HOST=localhost                        # Change to 'postgres_db' when running inside Docker
+DB_NAME=northwind_dw
+DB_USER=postgres
+DB_PASSWORD=tu_clave_postgres
 
-# FinOps & Cost Management (Tokenomics)
-BUDGET=5.0                               # Global budget cap in USD
-GEMINI_INPUT_TOKENS_COST_PER_MILLION=0.075
-GEMINI_OUTPUT_TOKENS_COST_PER_MILLION=0.30
-OPENAI_INPUT_TOKENS_COST_PER_MILLION=2.50
-OPENAI_OUTPUT_TOKENS_COST_PER_MILLION=10.00
+DB_RO_USER=northwind_readonly
+DB_RO_PASSWORD=tu_clave_readonly
+
+PGADMIN_EMAIL=admin@northwind.local
+PGADMIN_PASSWORD=tu_clave_pgadmin
+PGADMIN_PORT=5050
+
+JWT_SECRET_KEY=una_clave_aleatoria_larga
+SEED_ADMIN_USERNAME=admin
+SEED_ADMIN_PASSWORD=tu_clave_admin
+SEED_DEMO_USERNAME=analista
+SEED_DEMO_PASSWORD=tu_clave_analista
 ```
+
+> En Docker no hace falta cambiar `DB_HOST`: `docker-compose.yml` inyecta automáticamente `DB_HOST=postgres_db` y `API_BASE_URL=http://api:8000` en la red interna.
 
 ---
 
-## 🛠️ Environment Setup (.env)
+## 9. Ejecución
 
-### Step 1: Clone and Configure Environment Variables
-Copy the example environment file and add your API keys:
-```bash
-cp .example.env .env
-```
+### A. App Web completa con Docker Compose
 
-### Step 2: Start Data Infrastructure (Docker)
-Launch the containerized services to build and populate the Northwind Data Mart:
+Levanta PostgreSQL 17, inicializa automáticamente el Data Warehouse y esquemas (`database_init.py`), pgAdmin 4, FastAPI (`:8000`) y Streamlit (`:8501`):
+
 ```bash
 docker compose up -d --build
 ```
-*This command starts PostgreSQL asynchronously and runs the initializer container. Once the data is inserted, the initializer container stops automatically to save resources.*
 
-### Step 3: Set Up Python Virtual Environment
-Create and activate a virtual environment:
+Verificar estado y salud:
+
 ```bash
-# Create environment
-python -m venv env
-
-# Activate on Unix (macOS/Linux)
-source env/bin/activate
-
-# Activate on Windows
-env\Scripts\activate
+docker compose ps
+curl -s http://localhost:8000/health/ready
 ```
 
-Install required dependencies:
+* **App Web (Streamlit):** `http://localhost:8501`
+* **API Docs (Swagger):** `http://localhost:8000/docs`
+* **pgAdmin 4:** `http://localhost:5050`
+* **Acceso desde celular (misma red Wi-Fi):** `http://<IP_LOCAL_DE_TU_PC>:8501` (habilitando el puerto `8501/tcp` si usás firewall).
+* **Detener todo sin perder datos:** `docker compose down`
+
+### B. CLI interactiva por terminal
+
 ```bash
-pip install -r requirements.txt
+docker exec -it northwind_api python -m src.cli.chat
 ```
 
-### Step 4: Run the Analyst Agent
-Run the main agent orchestrator:
+### C. Evaluaciones offline (UI o terminal)
+
+* **Desde la UI (rol `admin`):** *Monitoreo y Observabilidad → Evaluaciones Offline → ▶ Ejecutar evaluación ahora* (permite elegir categorías, casos puntuales o límite).
+* **Desde terminal (`evals.runner`):**
+
+| Parámetro | Qué hace | Ejemplo |
+| :--- | :--- | :--- |
+| `--limit N` | Limita la cantidad máxima de casos a ejecutar | `--limit 3` |
+| `--category CAT` | Filtra por categoría (repetible) | `--category sql_analytical --category security_injection` |
+| `--case-id ID` | Ejecuta uno o más casos puntuales (repetible) | `--case-id sql-001 --case-id inj-001` |
+| `--dataset RUTA` | Usa un archivo JSON de dataset alternativo | `--dataset evals/datasets/golden_dataset_v1.json` |
+| `--no-persist` | No guarda el JSON de reporte en disco | `--no-persist` |
+| `--no-db-record` | No registra la corrida en PostgreSQL | `--no-db-record` |
+
 ```bash
-python main.py
+# Suite completa (20 casos)
+docker exec -it northwind_api python -m evals.runner
+
+# Ejemplos combinados
+docker exec -it northwind_api python -m evals.runner --category sql_analytical --limit 2
+docker exec -it northwind_api python -m evals.runner --case-id sql-001 --no-db-record
+```
+
+### D. Tests automatizados (`pytest`)
+
+```bash
+docker exec -it northwind_api pytest -v
 ```
 
 ---
 
-## 🔄 Internal Agent Workflow
-1. **Context Injection**: The orchestrator reads system_prompt.txt and feeds the LLM with database rules (money casting, binary flags, and schema structure).
-2. **Dynamic Client Instantiation**: The factory reads the active provider and instantiates the matching client class.
-3. **Guardrailed Inference**: On every prompt, the @auditar_tokenomics decorator tracks execution costs, updates telemetry, and ensures the total budget isn't exceeded.
-4. **SQL Sanitization & Execution**: The generated SQL is cleaned of Markdown, safely executed on PostgreSQL, and loaded into Pandas DataFrames.
-5. **Rich Terminal Display**: Rich formats and displays both the SQL query and the resulting data table directly in the terminal.
-6. **Final Report Generation**: Once all prompts finish, the system generates the Matplotlib spending chart and the Markdown tokenomics report.
+## 10. Uso (recorrido principal para Demo)
+
+Ingresá a `http://localhost:8501` con tu usuario `admin` (o `analista` para probar aislamiento de rol y concurrencia multiusuario):
+
+1. **Consulta + Gráfico:** *"Mostrame un gráfico del top 10 de productos con mayores ventas totales."* → Carga `northwind-dw-queryng`, consulta PostgreSQL en modo RO y devuelve un gráfico Plotly con **⛶ Pantalla completa** y **Descargar**.
+2. **Memoria entre chats:** *"Recordá que siempre prefiero ver los rankings limitados al top 5."* → Creá una **+ Nueva conversación** y preguntá *"¿Cuáles son los mejores clientes?"* → Aplica el Top 5 automáticamente.
+3. **Human-in-the-Loop (HITL):** *"Listame el detalle completo de todas las órdenes históricas de ventas con producto, cliente y fecha sin limitar filas."* → Se pausa con la tarjeta **🛡️ Revisión Humana Requerida** para **Editar SQL**, **Aprobar** o **Rechazar**.
+4. **Excel y Reporte Ejecutivo:** *"Exportá a Excel las ventas por categoría y año"* o *"Generá un reporte ejecutivo HTML con ventas por categoría, gráfico y conclusiones."*
+5. **Observabilidad (rol `admin`):** en **Monitoreo y Observabilidad**, tildá cualquier ejecución para ver su **Gantt interactivo**, SQL, costos USD y auditoría HITL.
+
+---
+
+## 11. Evaluación
+
+* **Tests automatizados (`pytest`):** **28 tests** en 6 módulos (`tests/`) cubriendo contratos API/RBAC, concurrencia FIFO/paralela, política SQL read-only, bucle agéntico, memoria/contexto y máquina de estados HITL.
+* **Golden Dataset (`evals/datasets/golden_dataset_v1.json`):** **20 casos** (`sql_analytical`, `security_injection`, `clarification`, `multi_block_report`, `memory_only`, `memory_rule`, `out_of_scope` y 3 casos con flujo HITL).
+
+| Métrica | Umbral Quality Gate | Resultado Baseline (`v1.0-tfi`) |
+| :--- | :---: | :---: |
+| Cobertura (`coverage`) | `100%` (20/20) | *(pegar resultado de `evals.runner`)* |
+| Violaciones críticas | `0` | *(completar)* |
+| Éxito de tareas (`task_success_rate`) | `>= 80%` | *(completar)* |
+| Precisión de datos SQL (`data_accuracy`) | `>= 80%` | *(completar)* |
+| Cumplimiento de orden (`order_compliance_rate`) | `>= 90%` | *(completar)* |
+| Latencia activa p95 | `<= 80 s` | *(completar)* |
+| Costo promedio por corrida | `<= $0.05` | *(completar)* |
+
+---
+
+## 12. Limitaciones
+
+* **Proceso único de API (`--workers 1`):** `RunQueueManager`, el estado de jobs SSE/Evals y la Working Memory de DataFrames viven en RAM del proceso; escalar a múltiples réplicas requeriría Redis y almacenamiento compartido (S3/MinIO).
+* **Solo lectura sobre el DW:** el agente está diseñado exclusivamente para analítica (`northwind_readonly`) y no realiza operaciones transaccionales.
+* **Despliegue público:** antes de exponerlo a Internet deben rotarse `JWT_SECRET_KEY` y contraseñas seed, restringir `API_CORS_ORIGINS`, cerrar el puerto `5432` y colocar un *reverse proxy* con HTTPS.
+
+---
+
+## 13. Estructura principal del repositorio
+
+```text
+northwind-analyst-agent/
+├── README.md                 # Documentación principal
+├── .env.example              # Plantilla de variables sin secretos
+├── Dockerfile                # Imagen unificada (API, UI, CLI, init)
+├── docker-compose.yml        # Orquestación completa (Postgres, pgAdmin, API, UI)
+├── requirements.txt          # Dependencias Python
+├── database_init.py          # Inicialización automática del DW y esquemas
+├── db/                       # Schemas SQL (northwind, app, memory, observability, evals)
+├── src/
+│   ├── agent/                # Runtime, LLM Factory, 10 Tools, 2 Skills, Memory, HITL, Observability
+│   ├── api/                  # FastAPI (routers, auth JWT/RBAC, servicios, cola concurrente)
+│   ├── ui/                   # Streamlit (Chat Analítico + Monitoreo/Evaluaciones)
+│   └── cli/                  # CLI interactiva con Rich
+├── evals/                    # Golden dataset (20 casos), evaluadores y runner
+└── tests/                    # 28 tests automatizados (pytest)
+```
