@@ -203,6 +203,23 @@ Ingresá a `http://localhost:8501` con tu usuario `admin` (o `analista` para pro
 4. **Excel y Reporte Ejecutivo:** *"Exportá a Excel las ventas por categoría y año"* o *"Generá un reporte ejecutivo HTML con ventas por categoría, gráfico y conclusiones."*
 5. **Observabilidad (rol `admin`):** en **Monitoreo y Observabilidad**, tildá cualquier ejecución para ver su **Gantt interactivo**, SQL, costos USD y auditoría HITL.
 
+### Capturas y cómo usar cada pantalla
+
+#### 1. Chat Analítico
+Elegí el proveedor en la barra lateral (`GEMINI`), escribí tu consulta en lenguaje natural y revisá tablas, gráficos Plotly, Excel o reportes anclados a la respuesta. Si el rol es `admin`, también verás **Monitoreo y Observabilidad**; en `analista` queda oculta.
+
+![Chat Analítico](docs/screenshots/chat-analitico.png)
+
+#### 2. Monitoreo — Ejecuciones y Trazas
+Filtrá por período, texto, `trace_id` o usuario/modelo, revisá los KPIs agregados del historial y tildá una fila de la tabla inferior para inspeccionar su Gantt paso a paso.
+
+![Monitoreo y Trazas](docs/screenshots/observabilidad-resumen.jpeg)
+
+#### 3. Monitoreo — Evaluaciones Offline
+Seleccioná categorías o casos puntuales, activá **Limitar cantidad de pruebas** si querés una corrida corta, elegí el proveedor LLM y pulsá **▶ Ejecutar evaluación ahora** para revisar el Quality Gate.
+
+![Evaluaciones Offline](docs/screenshots/evaluaciones-offline.jpeg)
+
 ---
 
 ## 11. Evaluación
